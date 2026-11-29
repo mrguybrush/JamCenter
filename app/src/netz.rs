@@ -499,6 +499,9 @@ struct Netz {
     video_guthaben: f64,
     video_t: Instant,
     video_empf: Option<(u32, Vec<Option<Vec<u8>>>)>,
+    /// letztes vollständig empfangenes Bild, letzte Bitte um ein Schlüsselbild
+    video_fertig: u32,
+    video_bitte: Option<Instant>,
 }
 
 fn ms_seit(t: Option<Instant>) -> f32 {
@@ -727,7 +730,7 @@ impl Netz {
                     self.stand(st);
                 }
             }
-            T_AUDIO | T_PING | T_MIX | T_VIDEO => {
+            T_AUDIO | T_PING | T_MIX | T_VIDEO | T_VIDEO_STEUER => {
                 if sitzung == self.d.krypto.sitzung {
                     return;
                 }
@@ -757,6 +760,10 @@ impl Netz {
                 } else if typ == T_VIDEO {
                     let k = inhalt.to_vec();
                     self.video_empfangen(&k);
+                } else if typ == T_VIDEO_STEUER {
+                    if inhalt.first() == Some(&1) {
+                        self.d.geteilt.video_key.store(true, Relaxed);
+                    }
                 } else {
                     self.ping(inhalt, von, direkt);
                 }
@@ -796,7 +803,7 @@ impl Netz {
         let dt = jetzt.duration_since(self.video_t).as_secs_f64().min(0.1);
         self.video_t = jetzt;
         let kbit = g.video_kbit.get() as f64;
-        if kbit <= 0.0 {
+        if kbit <= 0.0 && !g.video_key_anfordern.load(Relaxed) {
             self.video_bild = None;
             self.video_guthaben = 0.0;
             return;
@@ -812,8 +819,16 @@ impl Netz {
             self.video_bild = None;
             return;
         };
+        // Bitte um ein Schlüsselbild an die Gegenstelle (höchstens alle 0,5 s)
+        if g.video_key_anfordern.load(Relaxed) && self.video_bitte.is_none_or(|t| t.elapsed() > Duration::from_millis(500)) {
+            g.video_key_anfordern.store(false, Relaxed);
+            self.video_bitte = Some(Instant::now());
+            let krypto = self.d.krypto.clone();
+            krypto.versiegeln(T_VIDEO_STEUER, &[1], &mut self.raus);
+            self.senden(ziel);
+        }
         while let Some((nr, daten, teil)) = self.video_bild.take() {
-            let teile = daten.len().div_ceil(1100).max(1);
+            let teile = daten.len().div_ceil(1100).clamp(1, 1024);
             if teil >= teile {
                 break;
             }
@@ -841,14 +856,22 @@ impl Netz {
     fn video_empfangen(&mut self, k: &[u8]) {
         let mut l = Leser::neu(k, 0);
         let (Some(nr), Some(teil), Some(teile)) = (l.u32(), l.u16(), l.u16()) else { return };
-        if teile == 0 || teil >= teile || teile > 64 {
+        if teile == 0 || teil >= teile || teile > 1024 {
             return;
         }
         match &self.video_empf {
             // älteres Bild: verwerfen
             Some((alt, _)) if nr.wrapping_sub(*alt) > 0x8000_0000 => return,
             Some((alt, v)) if *alt == nr && v.len() == teile as usize => {}
-            _ => self.video_empf = Some((nr, vec![None; teile as usize])),
+            Some((alt, _)) if *alt == nr => return,
+            _ => {
+                // ein Bild fehlt (unvollständig oder übersprungen): H.264 braucht ein Schlüsselbild
+                if self.video_fertig != 0 && nr != self.video_fertig.wrapping_add(1) {
+                    self.d.geteilt.video_key_anfordern.store(true, Relaxed);
+                    self.d.geteilt.video_rein.lock().unwrap().push(vec![b'L']);
+                }
+                self.video_empf = Some((nr, vec![None; teile as usize]));
+            }
         }
         let Some((_, v)) = self.video_empf.as_mut() else { return };
         v[teil as usize] = Some(l.rest().to_vec());
@@ -861,6 +884,7 @@ impl Netz {
             q.push(bild);
             // Nummer merken, Teile freigeben (Nachzügler desselben Bildes nicht neu sammeln)
             self.video_empf = Some((nr, Vec::new()));
+            self.video_fertig = nr;
         }
     }
 
@@ -1313,6 +1337,8 @@ pub fn laufen(d: NetzDaten, empfang: Empfang) {
         video_guthaben: 0.0,
         video_t: jetzt,
         video_empf: None,
+        video_fertig: 0,
+        video_bitte: None,
     };
     let mut buf = [0u8; 2048];
     while !n.d.geteilt.stop.load(Relaxed) {

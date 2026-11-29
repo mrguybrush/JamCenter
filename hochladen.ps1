@@ -1,9 +1,10 @@
 <#
     Baut Jamcenter und spielt es auf dem Server ein:
       - Server (Relay) für Linux (statisch, musl) als Dienst jamcenter-relay
-      - Windows-App als Download (liegt nur auf dem Server, nicht in Git)
+      - Windows-App als Download (mit voreingestelltem Server, liegt nur auf dem Server, nicht in Git)
+      - GitHub-Release v<Version> mit der Windows-App OHNE Serveradresse (darüber laufen die Updates)
     Die App bettet die Server-Programme für die Anleitung „Eigener Server“ ein – deshalb erst Relay, dann App bauen.
-    Aufruf:  powershell -NoProfile -File hochladen.ps1 [-NurApp] [-NurRelay]
+    Aufruf:  powershell -NoProfile -File hochladen.ps1 [-NurApp] [-NurRelay] [-OhneRelease]
     Ziel steht in ziel.local.ps1 (nicht in Git):
       $SshZiel      = 'root@1.2.3.4'                 # SSH-Zugang (Schlüssel), Pflicht
       $StandardServer = 'jam.example.org'            # Vorgabe im Feld „Server“ (optional)
@@ -12,14 +13,14 @@
       $DownloadUrl  = 'https://…/Jamcenter.exe'
     Umgebungsvariable JAMCENTER_SSH überschreibt $SshZiel.
 #>
-param([switch]$NurApp, [switch]$NurRelay)
+param([switch]$NurApp, [switch]$NurRelay, [switch]$OhneRelease)
 $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
 $SshZiel = ''; $StandardServer = ''; $DownloadPfad = ''; $DownloadBesitzer = 'root:root'; $DownloadUrl = ''
 if (Test-Path "$PSScriptRoot\ziel.local.ps1") { . "$PSScriptRoot\ziel.local.ps1" }
 if ($env:JAMCENTER_SSH) { $SshZiel = $env:JAMCENTER_SSH }
 if (-not $SshZiel -and -not $NurApp) { throw 'Kein $SshZiel (ziel.local.ps1 oder JAMCENTER_SSH)' }
-if ($StandardServer) { $env:JAMCENTER_SERVER = $StandardServer }
+Remove-Item Env:JAMCENTER_SERVER -ErrorAction SilentlyContinue
 $Sudo = if ($SshZiel -like 'root@*') { '' } else { 'sudo ' }
 
 cargo build --release -p jamcenter-relay --target x86_64-unknown-linux-musl
@@ -46,12 +47,37 @@ if (-not $NurApp) {
     Write-Host 'Relay laeuft.'
 }
 
-if (-not $NurRelay) {
+function App-Bauen {
     cargo build --release -p jamcenter
     if ($LASTEXITCODE -ne 0) { throw 'Build App fehlgeschlagen' }
     # Programmsymbol (Logo) in die exe setzen – die GNU-Toolchain hat keinen Ressourcen-Compiler
     & powershell -NoProfile -File "$PSScriptRoot\icon_setzen.ps1" -Exe "$PSScriptRoot\target\release\jamcenter.exe"
     if ($LASTEXITCODE -ne 0) { throw 'Symbol setzen fehlgeschlagen' }
+}
+
+if (-not $NurRelay) {
+    $Version = ([regex]::Match((Get-Content "$PSScriptRoot\Cargo.toml" -Raw), 'version = "([^"]+)"')).Groups[1].Value
+    # 1) öffentliche Fassung ohne Serveradresse -> GitHub-Release (Updates laufen darüber)
+    if (-not $OhneRelease) {
+        App-Bauen
+        $Rel = "$PSScriptRoot\target\github"
+        New-Item -ItemType Directory -Force $Rel | Out-Null
+        Copy-Item "$PSScriptRoot\target\release\jamcenter.exe" "$Rel\Jamcenter.exe" -Force
+        $Sha = (Get-FileHash "$Rel\Jamcenter.exe" -Algorithm SHA256).Hash.ToLower()
+        $Notiz = "Windows-Programm Jamcenter $Version (ohne voreingestellten Server: im Feld Server die Adresse eintragen).`n`nSHA-256: $Sha"
+        & gh release view "v$Version" *> $null
+        if ($LASTEXITCODE -eq 0) {
+            & gh release upload "v$Version" "$Rel\Jamcenter.exe" --clobber
+        } else {
+            & gh release create "v$Version" "$Rel\Jamcenter.exe" --title "Jamcenter $Version" --notes $Notiz
+        }
+        if ($LASTEXITCODE -ne 0) { throw 'GitHub-Release fehlgeschlagen' }
+        Write-Host "GitHub-Release v${Version} - SHA-256 $Sha"
+    }
+    # 2) eigene Fassung mit voreingestelltem Server -> eigener Download
+    if ($StandardServer) { $env:JAMCENTER_SERVER = $StandardServer }
+    App-Bauen
+    Remove-Item Env:JAMCENTER_SERVER -ErrorAction SilentlyContinue
     if (-not $DownloadPfad) {
         Write-Host 'App gebaut: target\release\jamcenter.exe (kein $DownloadPfad in ziel.local.ps1 - nicht hochgeladen)'
         return

@@ -66,6 +66,9 @@ const ID_QUELLEN: i32 = 155;
 const ID_CHAT: i32 = 156;
 const ID_STIMM: i32 = 157;
 const ID_VIDEO: i32 = 158;
+const ID_UPDATE: i32 = 159;
+/// Update-Prüfung bzw. -Installation meldet sich
+const WM_UPDATE: u32 = WM_APP + 9;
 const ID_VI_QUELLE: i32 = 4200;
 const ID_VI_FPS: i32 = 4201;
 const VIDEO_FPS: [u32; 6] = [5, 10, 15, 20, 25, 30];
@@ -927,6 +930,12 @@ struct VideoFenster {
     quellen: Vec<String>,
 }
 
+/// Ergebnis aus dem Update-Faden
+enum UpdateErgebnis {
+    Geprueft(Result<Option<crate::update::Neu>, String>),
+    Installiert(Result<(std::path::PathBuf, bool), String>),
+}
+
 /// Stimmgerät
 struct StimmFenster {
     hwnd: HWND,
@@ -1036,11 +1045,16 @@ struct App {
     vf: Option<VideoFenster>,
     video_knopf: HWND,
     video: Option<crate::video::Sender>,
+    /// Update: Knopf, gefundene neue Version, Ergebnis der Prüfung/Installation, läuft gerade
+    update_knopf: HWND,
+    update_neu: Option<crate::update::Neu>,
+    update_erg: Arc<Mutex<Option<UpdateErgebnis>>>,
+    update_laeuft: bool,
+    update_von_hand: bool,
     /// Bild der Gegenstelle (Kamera) bzw. Leinwand ihres Bildschirms in voller Auflösung, zuletzt erneuert
     video_bild: Option<crate::video::Bild>,
     video_bild_t: Option<Instant>,
     video_neu: bool,
-    wic: Option<windows::Win32::Graphics::Imaging::IWICImagingFactory>,
     /// Mischpult der Gegenstelle: angezeigt?, ihre Regler (Kopie), Kanalnamen, letzter Stand von ihr,
     /// zuletzt an sie geschickte Änderung (Text, Zeit), letzte eigene Bedienung
     mp_fern: bool,
@@ -1249,7 +1263,8 @@ impl App {
         let latenz = self.label_in(h, "– ms", (488, 512, 120, 34), C_TEXT2, self.font_gross);
         let detail = self.label_in(h, "", (612, 507, 288, 46), C_TEXT2, fk);
         self.karten.push((self.pr(16, 562, 888, 34), ""));
-        let geraete = self.label_in(h, "", (30, 565, 760, 28), C_TEXT2, fk);
+        let geraete = self.label_in(h, "", (30, 565, 610, 28), C_TEXT2, fk);
+        self.update_knopf = self.knopf_in(h, "Nach Updates suchen", (646, 566, 148, 26), ID_UPDATE, 0, fk);
 
         self.c = Some(Steuer {
             raum,
@@ -1607,6 +1622,7 @@ impl App {
             ID_ANLEITUNG if code == BN_CLICKED => self.anleitung_oeffnen(),
             ID_AUFNAHMEN if code == BN_CLICKED => self.aufnahmen_oeffnen(),
             ID_CHAT if code == BN_CLICKED => self.chat_oeffnen(),
+            ID_UPDATE if code == BN_CLICKED => self.update_knopf_gedrueckt(),
             ID_VIDEO if code == BN_CLICKED => self.video_oeffnen(),
             ID_STIMM if code == BN_CLICKED => {
                 if self.st.is_some() {
@@ -3671,6 +3687,108 @@ impl App {
         }
     }
 
+    // ------------------------------------------------------------ Update (GitHub-Releases)
+    /// Im Hintergrund nach einer neuen Version fragen (beim Start still, per Knopf mit Meldung)
+    unsafe fn update_pruefen(&mut self, von_hand: bool) {
+        if self.update_laeuft {
+            return;
+        }
+        self.update_laeuft = true;
+        self.update_von_hand = von_hand;
+        if von_hand {
+            let k = self.update_knopf;
+            self.text_setzen(k, "Suche …");
+        }
+        let (ziel, h) = (self.update_erg.clone(), self.hwnd.0 as isize);
+        std::thread::spawn(move || {
+            let _com = audio::Com::sta();
+            let erg = crate::update::pruefen();
+            *ziel.lock().unwrap() = Some(UpdateErgebnis::Geprueft(erg));
+            let _ = PostMessageW(HWND(h as _), WM_UPDATE, WPARAM(0), LPARAM(0));
+        });
+    }
+
+    unsafe fn update_knopf_gedrueckt(&mut self) {
+        if self.update_laeuft {
+            return;
+        }
+        let Some(neu) = self.update_neu.clone() else {
+            self.update_pruefen(true);
+            return;
+        };
+        let v = neu.version.trim_start_matches(['v', 'V']).to_string();
+        let text = format!(
+            "Jamcenter {v} installieren? (jetzt {})\n\nDie Programmdatei wird von GitHub geladen und ersetzt, danach startet Jamcenter neu. Eine laufende Verbindung wird kurz getrennt. Einstellungen bleiben erhalten.",
+            env!("CARGO_PKG_VERSION")
+        );
+        if !frage(self.hwnd, &text) {
+            return;
+        }
+        self.felder_lesen();
+        self.einst.speichern();
+        self.update_laeuft = true;
+        let k = self.update_knopf;
+        self.text_setzen(k, "Lade Update …");
+        let (ziel, h, ordner) = (self.update_erg.clone(), self.hwnd.0 as isize, download_ordner());
+        std::thread::spawn(move || {
+            let _com = audio::Com::sta();
+            let erg = crate::update::installieren(&neu, &ordner);
+            *ziel.lock().unwrap() = Some(UpdateErgebnis::Installiert(erg));
+            let _ = PostMessageW(HWND(h as _), WM_UPDATE, WPARAM(0), LPARAM(0));
+        });
+    }
+
+    unsafe fn update_ergebnis(&mut self) {
+        let Some(erg) = self.update_erg.lock().unwrap().take() else { return };
+        self.update_laeuft = false;
+        let k = self.update_knopf;
+        match erg {
+            UpdateErgebnis::Geprueft(Ok(Some(neu))) => {
+                let t = format!("Update auf {} …", neu.version.trim_start_matches(['v', 'V']));
+                self.text_setzen(k, &t);
+                art_setzen(k, K_PRIMAER, true);
+                let _ = InvalidateRect(k, None, false);
+                self.update_neu = Some(neu);
+                if self.update_von_hand {
+                    self.update_knopf_gedrueckt();
+                }
+            }
+            UpdateErgebnis::Geprueft(Ok(None)) => {
+                self.text_setzen(k, "Nach Updates suchen");
+                if self.update_von_hand {
+                    hinweis(self.hwnd, &format!("Jamcenter {} ist aktuell.", env!("CARGO_PKG_VERSION")));
+                }
+            }
+            UpdateErgebnis::Geprueft(Err(e)) => {
+                self.text_setzen(k, "Nach Updates suchen");
+                if self.update_von_hand {
+                    hinweis(self.hwnd, &format!("Update-Prüfung fehlgeschlagen: {e}"));
+                }
+            }
+            UpdateErgebnis::Installiert(Ok((pfad, ersetzt))) => {
+                if ersetzt {
+                    // neue Fassung starten und diese schließen
+                    if std::process::Command::new(&pfad).spawn().is_ok() {
+                        let _ = PostMessageW(self.hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+                    } else {
+                        hinweis(self.hwnd, "Update installiert – bitte Jamcenter neu starten.");
+                    }
+                } else {
+                    self.text_setzen(k, "Nach Updates suchen");
+                    hinweis(self.hwnd, &format!("In diesem Ordner darf Jamcenter nicht schreiben. Die neue Version liegt hier:\n\n{}\n\nBitte diese Datei starten.", pfad.display()));
+                    if let Some(o) = pfad.parent() {
+                        ShellExecuteW(self.hwnd, w!("open"), &HSTRING::from(o.as_os_str()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
+                    }
+                }
+            }
+            UpdateErgebnis::Installiert(Err(e)) => {
+                let t = self.update_neu.as_ref().map(|n| format!("Update auf {} …", n.version.trim_start_matches(['v', 'V']))).unwrap_or_else(|| "Nach Updates suchen".into());
+                self.text_setzen(k, &t);
+                hinweis(self.hwnd, &format!("Update fehlgeschlagen: {e}"));
+            }
+        }
+    }
+
     // ------------------------------------------------------------ Video
     unsafe fn video_oeffnen(&mut self) {
         if let Some(vf) = &self.vf {
@@ -3738,30 +3856,13 @@ impl App {
             art_setzen(self.video_knopf, K_GEWAEHLT, sendet);
             let _ = InvalidateRect(self.video_knopf, None, false);
         }
-        // Bildschirm-Kacheln immer einsetzen (sonst fehlen sie später), Kamerabilder nur bei offenem Fenster
-        let liste: Vec<Vec<u8>> = std::mem::take(&mut *g.video_rein.lock().unwrap());
-        let offen = self.vf.is_some();
-        for m in liste {
-            if !offen && m.first() != Some(&b'K') {
-                continue;
-            }
-            if self.wic.is_none() {
-                self.wic = crate::video::fabrik().ok();
-            }
-            let Some(f) = &self.wic else { continue };
-            if m.first() == Some(&b'K') {
-                if crate::video::kacheln_anwenden(f, &mut self.video_bild, &m) {
-                    self.video_bild_t = Some(Instant::now());
-                    // Lebenszeichen ohne Kacheln ändern nichts am Bild
-                    if m.len() > 7 && u16::from_le_bytes([m[5], m[6]]) > 0 {
-                        self.video_neu = true;
-                    }
-                }
-            } else if let Ok(b) = crate::video::jpeg_dekodieren(f, &m) {
-                self.video_bild = Some(b);
-                self.video_bild_t = Some(Instant::now());
-                self.video_neu = true;
-            }
+        // Dekodieren läuft im Thread „video-empfang“ (video::empfang_starten), hier nur übernehmen
+        g.video_fenster_offen.store(self.vf.is_some(), Relaxed);
+        let fertig = g.video_fern.lock().unwrap().take();
+        if let Some(b) = fertig {
+            self.video_bild = Some(b);
+            self.video_bild_t = Some(Instant::now());
+            self.video_neu = true;
         }
         if self.vf.is_none() {
             return;
@@ -4353,6 +4454,10 @@ impl App {
                 self.takt();
                 Some(LRESULT(0))
             }
+            x if x == WM_UPDATE => {
+                self.update_ergebnis();
+                Some(LRESULT(0))
+            }
             x if x == WM_APP + 1 => {
                 if self.asio() {
                     let c = self.c.as_ref().unwrap();
@@ -4652,10 +4757,14 @@ pub fn ausfuehren() {
             vf: None,
             video_knopf: HWND::default(),
             video: None,
+            update_knopf: HWND::default(),
+            update_neu: None,
+            update_erg: Arc::new(Mutex::new(None)),
+            update_laeuft: false,
+            update_von_hand: false,
             video_bild: None,
             video_bild_t: None,
             video_neu: false,
-            wic: None,
             mp_fern: false,
             fern: Arc::new(Geteilt::neu()),
             fern_namen: Vec::new(),
@@ -4673,6 +4782,9 @@ pub fn ausfuehren() {
         };
         app.aufbauen();
         app.zusatz_anwenden();
+        crate::update::aufraeumen();
+        app.update_pruefen(false);
+        crate::video::empfang_starten(app.geteilt.clone());
         APP.with(|a| *a.borrow_mut() = Some(app));
         SetTimer(hwnd, 1, 40, None);
         let _ = ShowWindow(hwnd, SW_SHOW);

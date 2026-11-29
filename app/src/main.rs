@@ -4,6 +4,8 @@
 mod abspielen;
 mod stimmen;
 mod video;
+mod update;
+mod h264;
 mod analyse;
 mod aufnahmen;
 mod anleitung;
@@ -44,6 +46,8 @@ fn main() {
         Some("--anhoeren") => abspielen::probe(&args[2..]),
         // --video [kamera|bildschirm] [sek]: Aufnahme und JPEG prüfen
         Some("--video") => video::probe(&args[2..]),
+        // --update: neuestes GitHub-Release anzeigen
+        Some("--update") => update::probe(),
         // --hochladen <server> <raum> <datei> [passwort]: Spur hochladen
         Some("--hochladen") => abspielen::hochladen_probe(&args[2..]),
         Some("--takt") => audio::takt_messen(args.get(2).map(|s| s.as_str()).unwrap_or(""), args.get(3).is_some_and(|s| s == "1"), args.get(4).and_then(|s| s.parse().ok()).unwrap_or(5)),

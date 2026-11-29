@@ -335,6 +335,12 @@ pub struct Geteilt {
     pub video_rein: Mutex<Vec<Vec<u8>>>,
     pub video_eigen: Mutex<Option<crate::video::Bild>>,
     pub video_kbit: AtomicF32,
+    /// Gegenstelle möchte ein Schlüsselbild von uns / wir möchten eins von ihr
+    pub video_key: AtomicBool,
+    pub video_key_anfordern: AtomicBool,
+    /// Empfang: Videofenster offen, fertig dekodiertes Bild der Gegenstelle
+    pub video_fenster_offen: AtomicBool,
+    pub video_fern: Mutex<Option<crate::video::Bild>>,
     pub video_status: Mutex<String>,
     /// Wunsch der Oberfläche: (an, Ablage-Kennung, Name, Klangform des Metronoms falls mit aufnehmen)
     pub aufnahme_wunsch: Mutex<Option<(bool, [u8; 32], String, Option<u8>)>>,
@@ -444,6 +450,10 @@ impl Geteilt {
             video_rein: Mutex::new(Vec::new()),
             video_eigen: Mutex::new(None),
             video_kbit: AtomicF32::neu(0.0),
+            video_key: AtomicBool::new(false),
+            video_key_anfordern: AtomicBool::new(false),
+            video_fenster_offen: AtomicBool::new(false),
+            video_fern: Mutex::new(None),
             video_status: Mutex::new(String::new()),
             aufnahme_an: AtomicBool::new(false),
             aufnahme_start: AtomicU64::new(0),

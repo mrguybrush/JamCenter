@@ -50,6 +50,8 @@ pub const T_PING: u8 = 0x11;
 pub const T_MIX: u8 = 0x13;
 /// App -> App: Videobild (JPEG) in Teilen: Bildnummer u32, Teil u16, Teile u16, Daten
 pub const T_VIDEO: u8 = 0x14;
+/// App -> App: Bitte um ein Schlüsselbild (nach Verlust)
+pub const T_VIDEO_STEUER: u8 = 0x15;
 
 pub const STATUS_OK: u8 = 0;
 pub const STATUS_VOLL: u8 = 1;

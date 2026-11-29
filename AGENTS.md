@@ -100,13 +100,21 @@ Einstellungen `%APPDATA%\Jamcenter\` (`einstellungen.txt`, Passwort per DPAPI; a
   (Bitrate +30 %, höchstens 4 KB am Stück, `video_senden()`) – keine Schübe vor dem Ton. Automatik (`Automatik`, mit dem Nutzer so abgesprochen):
   Start 500 kbit/s, max. 1000, bei Verlust > 0,5 % oder Puffer der Gegenstelle > Minimum + 3 ms ×0,6 (min. 120), sonst alle 4 s +15 %; ist auch
   das Minimum zu viel, 15 s Pause. Qualität/Breite folgen der Bildgröße. Sendet nur mit Gegenstelle; Fenster zu = nichts dekodieren.
-  **Bildschirm** (1.9.1): volle Auflösung (BitBlt OHNE CAPTUREBLT – das ließ den Mauszeiger flackern), 64×64-Kacheln (`Kacheln`): nur gegenüber
-  dem zuletzt Verschickten geänderte + reihum 2 zur Auffrischung, je Nachricht so viele wie ins Bitraten-Budget passen (Rest folgt), Nachricht
-  'K'+Größe+Kacheln (JPEG q 0,8) im selben `T_VIDEO`-Weg; Sender wartet, bis die vorige Nachricht raus ist; 1×/s Lebenszeichen. Empfänger:
-  `video_rein` ist eine Warteschlange, Kacheln landen auch bei geschlossenem Fenster in der Leinwand (`App.video_bild`), Fenster vergrößerbar.
-  Gemessen 2560×1440: erstes Vollbild ≈ 1 MB (bei 1 Mbit/s ≈ 8 s Aufbau), danach wenige KB je Bild; Aufnahme 35–50 ms (GDI).
-  Prüfen: `jamcenter --video kamera|bildschirm|kacheln [sek]` (speichert %TEMP%\jamcenter_video.jpg). Weitere Quellen haben eigenen Exklusiv-Schalter
+  **Bildschirm** (1.10.0, ersetzt die Kacheln aus 1.9.1 – die bauten das Bild stückweise auf und flackerten): Aufnahme per Desktop
+  Duplication (`Duplizierung`, D3D11-Staging-Textur, GDI nur als Rückfall, Mauszeiger selbst eingezeichnet), volle Auflösung, **H.264** über die
+  Windows-MFTs (`app/src/h264.rs`, CMSH264EncoderMFT/DecoderMFT, synchron). Wichtig: `CODECAPI_AVLowLatencyMode` VOR den Medientypen setzen, sonst
+  puffert der Encoder alle Bilder; Baseline-Profil, CBR = Automatik-Bitrate, GOP 10 s. Nachricht 'H'+Breite+Höhe+Schlüssel+Annex-B, bis 1024 Teile.
+  Sender kodiert nur, wenn die vorige Nachricht raus ist (Strom lückenlos). Empfänger: Netz meldet fehlende Bilder ('L' in `video_rein`) und bittet
+  per `T_VIDEO_STEUER` um ein Schlüsselbild; Thread „video-empfang“ (`empfang_starten`) dekodiert nur bei offenem Fenster, wartet nach Verlust/Öffnen
+  auf ein Schlüsselbild (Bitte höchstens alle 3 s). Gemessen 2560×1440: Schlüsselbild ~170–220 KB, danach 0,5–3 KB je Bild; Sender ~30 ms/Bild,
+  Empfänger ~23 ms/Bild. Kamera bleibt JPEG.
+  Prüfen: `jamcenter --video kamera|bildschirm|h264 [sek]` (speichert %TEMP%\jamcenter_video.jpg). Weitere Quellen haben eigenen Exklusiv-Schalter
   (`zusatz_exklusiv`; ASIO ist immer exklusiv, dort fehlt der Hauptschalter).
+- **Update** (1.10.0, `app/src/update.rs`, Knopf in der Fußzeile, Prüfung still beim Start): GitHub-API `releases/latest` von mrguybrush/JamCenter
+  (URLDownloadToFileW), Asset `Jamcenter.exe`, Prüfsumme aus dem `digest` des Assets; laufende exe wird zu `….alt` umbenannt, neue an ihre Stelle,
+  Neustart (`.alt` räumt der nächste Start weg); ohne Schreibrecht landet sie in Downloads. Releases legt `hochladen.ps1` an (Fassung OHNE
+  Serveradresse, damit die Schuladresse nicht öffentlich wird; `-OhneRelease` zum Weglassen); der eigene Download bekommt die Fassung mit Vorgabe.
+  Gespeicherte Server bleiben beim Update erhalten. Prüfen: `jamcenter --update`.
 - Testen hier am PC: frisch gebaute exe bekommen keine UDP-Antworten (auch nicht localhost), bis jemand die Windows-Firewall-Abfrage
   „Zugriff zulassen“ bestätigt – Netztests also nur nach Freigabe durch den Nutzer.
 - Stolperstein (2026-11-27): `DrawTextW` nie mit leerem Text aufrufen (leerer Vec = ungültiger Zeiger → seltener Absturz 0xC000041D in USER32).
