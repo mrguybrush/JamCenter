@@ -331,7 +331,8 @@ pub struct Geteilt {
     pub fern_setzen: Mutex<Option<String>>,
     /// Video: nächstes zu sendendes Bild (JPEG), zuletzt empfangenes, eigene Vorschau, Bitrate, Zustand
     pub video_raus: Mutex<Option<Vec<u8>>>,
-    pub video_rein: Mutex<Option<Vec<u8>>>,
+    /// empfangene Nachrichten (Kacheln dürfen nicht verloren gehen -> Warteschlange)
+    pub video_rein: Mutex<Vec<Vec<u8>>>,
     pub video_eigen: Mutex<Option<crate::video::Bild>>,
     pub video_kbit: AtomicF32,
     pub video_status: Mutex<String>,
@@ -440,7 +441,7 @@ impl Geteilt {
             fern_mix: Mutex::new(None),
             fern_setzen: Mutex::new(None),
             video_raus: Mutex::new(None),
-            video_rein: Mutex::new(None),
+            video_rein: Mutex::new(Vec::new()),
             video_eigen: Mutex::new(None),
             video_kbit: AtomicF32::neu(0.0),
             video_status: Mutex::new(String::new()),

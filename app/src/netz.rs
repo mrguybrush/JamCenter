@@ -854,7 +854,11 @@ impl Netz {
         v[teil as usize] = Some(l.rest().to_vec());
         if v.iter().all(|t| t.is_some()) {
             let bild: Vec<u8> = v.iter().flat_map(|t| t.clone().unwrap_or_default()).collect();
-            *self.d.geteilt.video_rein.lock().unwrap() = Some(bild);
+            let mut q = self.d.geteilt.video_rein.lock().unwrap();
+            if q.len() >= 64 {
+                q.remove(0);
+            }
+            q.push(bild);
             // Nummer merken, Teile freigeben (Nachzügler desselben Bildes nicht neu sammeln)
             self.video_empf = Some((nr, Vec::new()));
         }

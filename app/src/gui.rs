@@ -923,8 +923,6 @@ struct VideoFenster {
     flaeche: RECT,
     /// Einträge der Quellen-Auswahl als Einstellungswert ("" = aus)
     quellen: Vec<String>,
-    fern: Option<crate::video::Bild>,
-    fern_t: Option<Instant>,
 }
 
 /// Stimmgerät
@@ -1036,6 +1034,10 @@ struct App {
     vf: Option<VideoFenster>,
     video_knopf: HWND,
     video: Option<crate::video::Sender>,
+    /// Bild der Gegenstelle (Kamera) bzw. Leinwand ihres Bildschirms in voller Auflösung, zuletzt erneuert
+    video_bild: Option<crate::video::Bild>,
+    video_bild_t: Option<Instant>,
+    video_neu: bool,
     wic: Option<windows::Win32::Graphics::Imaging::IWICImagingFactory>,
     /// Mischpult der Gegenstelle: angezeigt?, ihre Regler (Kopie), Kanalnamen, letzter Stand von ihr,
     /// zuletzt an sie geschickte Änderung (Text, Zeit), letzte eigene Bedienung
@@ -3678,7 +3680,8 @@ impl App {
             let _ = SetForegroundWindow(vf.hwnd);
             return;
         }
-        let stil = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
+        // vergrößerbar/maximierbar: Bildschirmübertragungen in voller Auflösung ansehen
+        let stil = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
         let mut r = RECT { left: 0, top: 0, right: self.p(800), bottom: self.p(508) };
         let _ = AdjustWindowRectEx(&mut r, stil, false, WINDOW_EX_STYLE(0));
         let Ok(fenster) = CreateWindowExW(
@@ -3714,7 +3717,8 @@ impl App {
         let fps_wahl = VIDEO_FPS.iter().position(|&f| f == self.einst.video_fps).unwrap_or(2);
         Self::eintraege(fps, &fps_namen, fps_wahl);
         let status = self.label_in(fenster, "", (544, 14, 240, 34), C_TEXT2, self.font_klein);
-        self.vf = Some(VideoFenster { hwnd: fenster, quelle, fps, status, flaeche: self.pr(16, 58, 768, 432), quellen, fern: None, fern_t: None });
+        self.vf = Some(VideoFenster { hwnd: fenster, quelle, fps, status, flaeche: self.pr(16, 58, 768, 432), quellen });
+        self.video_neu = true;
         let _ = ShowWindow(fenster, SW_SHOW);
     }
 
@@ -3736,24 +3740,33 @@ impl App {
             art_setzen(self.video_knopf, K_GEWAEHLT, sendet);
             let _ = InvalidateRect(self.video_knopf, None, false);
         }
-        if self.vf.is_none() {
-            // geschlossen: nichts dekodieren
-            g.video_rein.lock().unwrap().take();
-            return;
-        }
-        let neu = g.video_rein.lock().unwrap().take();
-        if let Some(jpeg) = neu {
+        // Bildschirm-Kacheln immer einsetzen (sonst fehlen sie später), Kamerabilder nur bei offenem Fenster
+        let liste: Vec<Vec<u8>> = std::mem::take(&mut *g.video_rein.lock().unwrap());
+        let offen = self.vf.is_some();
+        for m in liste {
+            if !offen && m.first() != Some(&b'K') {
+                continue;
+            }
             if self.wic.is_none() {
                 self.wic = crate::video::fabrik().ok();
             }
-            if let Some(f) = &self.wic {
-                if let Ok(b) = crate::video::jpeg_dekodieren(f, &jpeg) {
-                    if let Some(vf) = &mut self.vf {
-                        vf.fern = Some(b);
-                        vf.fern_t = Some(Instant::now());
+            let Some(f) = &self.wic else { continue };
+            if m.first() == Some(&b'K') {
+                if crate::video::kacheln_anwenden(f, &mut self.video_bild, &m) {
+                    self.video_bild_t = Some(Instant::now());
+                    // Lebenszeichen ohne Kacheln ändern nichts am Bild
+                    if m.len() > 7 && u16::from_le_bytes([m[5], m[6]]) > 0 {
+                        self.video_neu = true;
                     }
                 }
+            } else if let Ok(b) = crate::video::jpeg_dekodieren(f, &m) {
+                self.video_bild = Some(b);
+                self.video_bild_t = Some(Instant::now());
+                self.video_neu = true;
             }
+        }
+        if self.vf.is_none() {
+            return;
         }
         let status = if self.einst.video_quelle.is_empty() {
             "Du sendest kein Video.".to_string()
@@ -3766,8 +3779,9 @@ impl App {
         let Some(vf) = &self.vf else { return };
         let (h, st, r) = (vf.hwnd, vf.status, vf.flaeche);
         self.text_setzen(st, &status);
-        // eigenes Bild ändert sich laufend: alle 80 ms neu zeichnen
-        if self.takt % 2 == 0 {
+        // nur bei neuem Bild der Gegenstelle neu zeichnen, das eigene Vorschaubild höchstens 5× je Sekunde
+        if self.video_neu || (sendet && self.takt % 5 == 0) {
+            self.video_neu = false;
             let _ = InvalidateRect(h, Some(&r), false);
         }
     }
@@ -3778,8 +3792,9 @@ impl App {
         let eigen = self.geteilt.video_eigen.lock().unwrap().clone();
         gepuffert(hdc, &r, |dc| {
             fuellen(dc, &r, rgb(0, 0, 0));
-            let aktuell = vf.fern_t.is_some_and(|t| t.elapsed() < Duration::from_secs(3));
-            match (&vf.fern, aktuell) {
+            // die Gegenstelle meldet sich mindestens einmal je Sekunde; erst nach 15 s Ruhe gilt das Video als aus
+            let aktuell = self.video_bild_t.is_some_and(|t| t.elapsed() < Duration::from_secs(15));
+            match (&self.video_bild, aktuell) {
                 (Some(b), true) => crate::video::zeichnen(dc, b, &r),
                 _ => {
                     let alt = SelectObject(dc, HGDIOBJ(self.font.0));
@@ -3801,9 +3816,25 @@ impl App {
         });
     }
 
-    unsafe fn video_nachricht(&mut self, msg: u32, wp: WPARAM) -> Option<LRESULT> {
+    unsafe fn video_nachricht(&mut self, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         let fenster = self.vf.as_ref()?.hwnd;
         match msg {
+            WM_SIZE => {
+                // Videofläche folgt der Fenstergröße
+                let mut c = RECT::default();
+                let _ = GetClientRect(fenster, &mut c);
+                let flaeche = RECT { left: self.p(16), top: self.p(58), right: (c.right - self.p(16)).max(self.p(120)), bottom: (c.bottom - self.p(16)).max(self.p(120)) };
+                if let Some(vf) = &mut self.vf {
+                    vf.flaeche = flaeche;
+                }
+                let _ = InvalidateRect(fenster, None, false);
+                Some(LRESULT(0))
+            }
+            WM_GETMINMAXINFO => {
+                let mm = &mut *(lp.0 as *mut MINMAXINFO);
+                mm.ptMinTrackSize = POINT { x: self.p(560), y: self.p(360) };
+                Some(LRESULT(0))
+            }
             WM_COMMAND => {
                 let id = (wp.0 & 0xFFFF) as i32;
                 let code = ((wp.0 >> 16) & 0xFFFF) as u32;
@@ -4498,7 +4529,7 @@ extern "system" fn fensterfunktion(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             } else if app.st.as_ref().is_some_and(|m| m.hwnd == hwnd) {
                 app.stimm_nachricht(msg, wp)
             } else if app.vf.as_ref().is_some_and(|m| m.hwnd == hwnd) {
-                app.video_nachricht(msg, wp)
+                app.video_nachricht(msg, wp, lp)
             } else {
                 None
             }
@@ -4623,6 +4654,9 @@ pub fn ausfuehren() {
             vf: None,
             video_knopf: HWND::default(),
             video: None,
+            video_bild: None,
+            video_bild_t: None,
+            video_neu: false,
             wic: None,
             mp_fern: false,
             fern: Arc::new(Geteilt::neu()),

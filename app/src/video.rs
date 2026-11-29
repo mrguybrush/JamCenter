@@ -133,7 +133,177 @@ impl Kamera {
     }
 }
 
+/// Hauptbildschirm in voller Auflösung (BitBlt ohne CAPTUREBLT – das ließ den Mauszeiger flackern)
+unsafe fn bildschirm_voll() -> Option<Bild> {
+    let (w, h) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    let quelle = GetDC(None);
+    let mdc = CreateCompatibleDC(quelle);
+    let bmp = CreateCompatibleBitmap(quelle, w, h);
+    let alt = SelectObject(mdc, bmp);
+    let _ = BitBlt(mdc, 0, 0, w, h, quelle, 0, 0, SRCCOPY);
+    let mut bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER { biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB.0, ..Default::default() },
+        ..Default::default()
+    };
+    let mut bgra = vec![0u8; (w * h * 4) as usize];
+    let n = GetDIBits(mdc, bmp, 0, h as u32, Some(bgra.as_mut_ptr() as _), &mut bmi, DIB_RGB_COLORS);
+    SelectObject(mdc, alt);
+    let _ = DeleteObject(bmp);
+    let _ = DeleteDC(mdc);
+    ReleaseDC(None, quelle);
+    (n > 0).then_some(Bild { w: w as u32, h: h as u32, bgra })
+}
+
+/// Kachelgröße der Bildschirmübertragung
+pub const KACHEL: u32 = 64;
+
+/// Bildschirm als Kacheln: verschickt werden nur Kacheln, die sich gegenüber dem zuletzt
+/// Verschickten geändert haben (so bleibt die volle Auflösung bezahlbar), dazu reihum ein paar
+/// unveränderte (falls unterwegs etwas verloren ging).
+pub struct Kacheln {
+    gesendet: Option<Bild>,
+    reihum: usize,
+}
+
+impl Kacheln {
+    pub fn neu() -> Self {
+        Kacheln { gesendet: None, reihum: 0 }
+    }
+
+    fn kachel(b: &Bild, x: u32, y: u32) -> Bild {
+        let w = KACHEL.min(b.w - x);
+        let h = KACHEL.min(b.h - y);
+        let mut bgra = Vec::with_capacity((w * h * 4) as usize);
+        for yy in y..y + h {
+            let i = ((yy * b.w + x) * 4) as usize;
+            bgra.extend_from_slice(&b.bgra[i..i + (w * 4) as usize]);
+        }
+        Bild { w, h, bgra }
+    }
+
+    fn gleich(a: &Bild, b: &Bild, x: u32, y: u32) -> bool {
+        let w = KACHEL.min(a.w - x);
+        let h = KACHEL.min(a.h - y);
+        (y..y + h).all(|yy| {
+            let i = ((yy * a.w + x) * 4) as usize;
+            let n = (w * 4) as usize;
+            a.bgra[i..i + n] == b.bgra[i..i + n]
+        })
+    }
+
+    /// Nachricht mit geänderten Kacheln bis `budget` Bytes; liefert (Nachricht, noch offene Kacheln).
+    /// Format: 'K', Breite u16, Höhe u16, Anzahl u16, je Kachel x u16, y u16, Länge u32, JPEG
+    pub fn nachricht(&mut self, wic: &IWICImagingFactory, b: &Bild, budget: usize, qualitaet: f32) -> Result<(Vec<u8>, usize), String> {
+        if self.gesendet.as_ref().is_none_or(|s| s.w != b.w || s.h != b.h) {
+            // neu: alles schwarz annehmen, dann gelten alle Kacheln als geändert
+            self.gesendet = Some(Bild { w: b.w, h: b.h, bgra: vec![1u8; (b.w * b.h * 4) as usize] });
+        }
+        let sp = b.w.div_ceil(KACHEL);
+        let zl = b.h.div_ceil(KACHEL);
+        let alle = (sp * zl) as usize;
+        let gesendet = self.gesendet.as_ref().unwrap();
+        let mut liste: Vec<(u32, u32)> = Vec::new();
+        for ky in 0..zl {
+            for kx in 0..sp {
+                if !Self::gleich(b, gesendet, kx * KACHEL, ky * KACHEL) {
+                    liste.push((kx * KACHEL, ky * KACHEL));
+                }
+            }
+        }
+        let offen_gesamt = liste.len();
+        // reihum zwei unveränderte zur Auffrischung
+        for _ in 0..2 {
+            self.reihum = (self.reihum + 1) % alle.max(1);
+            let k = ((self.reihum as u32 % sp) * KACHEL, (self.reihum as u32 / sp) * KACHEL);
+            if !liste.contains(&k) {
+                liste.push(k);
+            }
+        }
+        let mut m = vec![b'K'];
+        m.extend_from_slice(&(b.w as u16).to_le_bytes());
+        m.extend_from_slice(&(b.h as u16).to_le_bytes());
+        m.extend_from_slice(&0u16.to_le_bytes());
+        let mut n = 0u16;
+        let mut verschickt = 0;
+        for (x, y) in liste {
+            if n > 0 && m.len() >= budget {
+                break;
+            }
+            let k = Self::kachel(b, x, y);
+            let j = jpeg_kodieren(wic, &k, qualitaet)?;
+            if n > 0 && m.len() + j.len() + 8 > budget.max(1200) {
+                break;
+            }
+            m.extend_from_slice(&(x as u16).to_le_bytes());
+            m.extend_from_slice(&(y as u16).to_le_bytes());
+            m.extend_from_slice(&(j.len() as u32).to_le_bytes());
+            m.extend_from_slice(&j);
+            n += 1;
+            verschickt += 1;
+            // als verschickt merken
+            let s = self.gesendet.as_mut().unwrap();
+            for yy in 0..k.h {
+                let i = (((y + yy) * s.w + x) * 4) as usize;
+                let q = (yy * k.w * 4) as usize;
+                s.bgra[i..i + (k.w * 4) as usize].copy_from_slice(&k.bgra[q..q + (k.w * 4) as usize]);
+            }
+        }
+        m[5..7].copy_from_slice(&n.to_le_bytes());
+        Ok((m, offen_gesamt.saturating_sub(verschickt)))
+    }
+}
+
+/// Kachel-Nachricht in die Leinwand einsetzen (neue Größe = neue, schwarze Leinwand)
+pub fn kacheln_anwenden(wic: &IWICImagingFactory, leinwand: &mut Option<Bild>, m: &[u8]) -> bool {
+    if m.len() < 7 || m[0] != b'K' {
+        return false;
+    }
+    let w = u16::from_le_bytes([m[1], m[2]]) as u32;
+    let h = u16::from_le_bytes([m[3], m[4]]) as u32;
+    let n = u16::from_le_bytes([m[5], m[6]]) as usize;
+    if w == 0 || h == 0 || w > 8192 || h > 8192 {
+        return false;
+    }
+    if leinwand.as_ref().is_none_or(|l| l.w != w || l.h != h) {
+        let mut bgra = vec![0u8; (w * h * 4) as usize];
+        for p in bgra.chunks_exact_mut(4) {
+            p[3] = 255;
+        }
+        *leinwand = Some(Bild { w, h, bgra });
+    }
+    let l = leinwand.as_mut().unwrap();
+    let mut pos = 7;
+    for _ in 0..n {
+        if pos + 8 > m.len() {
+            return false;
+        }
+        let x = u16::from_le_bytes([m[pos], m[pos + 1]]) as u32;
+        let y = u16::from_le_bytes([m[pos + 2], m[pos + 3]]) as u32;
+        let len = u32::from_le_bytes(m[pos + 4..pos + 8].try_into().unwrap()) as usize;
+        pos += 8;
+        if pos + len > m.len() {
+            return false;
+        }
+        if let Ok(k) = jpeg_dekodieren(wic, &m[pos..pos + len]) {
+            if x < w && y < h {
+                let kw = k.w.min(w - x);
+                for yy in 0..k.h.min(h - y) {
+                    let z = (((y + yy) * w + x) * 4) as usize;
+                    let q = (yy * k.w * 4) as usize;
+                    l.bgra[z..z + (kw * 4) as usize].copy_from_slice(&k.bgra[q..q + (kw * 4) as usize]);
+                }
+            }
+        }
+        pos += len;
+    }
+    true
+}
+
 /// Hauptbildschirm, verkleinert auf `breite` Pixel
+#[allow(dead_code)]
 unsafe fn bildschirm(breite: u32) -> Option<Bild> {
     let (sw, sh) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
     if sw <= 0 || sh <= 0 {
@@ -147,7 +317,7 @@ unsafe fn bildschirm(breite: u32) -> Option<Bild> {
     let alt = SelectObject(mdc, bmp);
     SetStretchBltMode(mdc, HALFTONE);
     let _ = SetBrushOrgEx(mdc, 0, 0, None);
-    let _ = StretchBlt(mdc, 0, 0, w, h, quelle, 0, 0, sw, sh, SRCCOPY | CAPTUREBLT);
+    let _ = StretchBlt(mdc, 0, 0, w, h, quelle, 0, 0, sw, sh, SRCCOPY);
     let mut bmi = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER { biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB.0, ..Default::default() },
         ..Default::default()
@@ -369,7 +539,10 @@ unsafe fn laufen(quelle: &str, fps: u32, g: &Geteilt, stop: &AtomicBool) -> Resu
         None => None,
     };
     let bildschirm_modus = kamera.is_none();
-    let mut breite: u32 = if bildschirm_modus { 1024 } else { 640 };
+    if bildschirm_modus {
+        return bildschirm_laufen(fps, g, stop, &wic);
+    }
+    let mut breite: u32 = 640;
     let mut qualitaet = 0.6f32;
     let mut auto = Automatik::neu();
     let abstand = Duration::from_secs_f64(1.0 / fps as f64);
@@ -424,6 +597,52 @@ unsafe fn laufen(quelle: &str, fps: u32, g: &Geteilt, stop: &AtomicBool) -> Resu
     Ok(())
 }
 
+/// Bildschirm in voller Auflösung als Kacheln. Bei knapper Bitrate werden pro Bild nur so viele
+/// Kacheln verschickt, wie hineinpassen – der Rest folgt in den nächsten Bildern (lieber langsamer
+/// als unscharf). Höchstens 60 KB je Nachricht.
+unsafe fn bildschirm_laufen(fps: u32, g: &Geteilt, stop: &AtomicBool, wic: &IWICImagingFactory) -> Result<(), String> {
+    let mut kacheln = Kacheln::neu();
+    let mut auto = Automatik::neu();
+    let abstand = Duration::from_secs_f64(1.0 / fps as f64);
+    let mut naechstes = Instant::now();
+    let mut zuletzt = Instant::now() - Duration::from_secs(5);
+    *g.video_status.lock().unwrap() = String::new();
+    while !stop.load(Relaxed) {
+        let jetzt = Instant::now();
+        if jetzt < naechstes {
+            thread::sleep((naechstes - jetzt).min(Duration::from_millis(20)));
+            continue;
+        }
+        naechstes += abstand;
+        if naechstes < Instant::now() {
+            naechstes = Instant::now() + abstand;
+        }
+        let (kbit, pause, hinweis) = auto.takt(g);
+        g.video_kbit.set(if pause { 0.0 } else { kbit });
+        // Nachricht noch unterwegs: dieses Bild auslassen (sonst gingen Kacheln verloren)
+        if g.video_raus.lock().unwrap().is_some() {
+            continue;
+        }
+        let Some(b) = bildschirm_voll() else { continue };
+        *g.video_eigen.lock().unwrap() = Some(skalieren(&b, 320));
+        if pause {
+            *g.video_status.lock().unwrap() = hinweis.to_string();
+            continue;
+        }
+        let budget = ((kbit * 1000.0 / 8.0 / fps as f32) as usize).clamp(1500, 60_000);
+        let (m, offen) = kacheln.nachricht(wic, &b, budget, 0.8)?;
+        let n = u16::from_le_bytes([m[5], m[6]]);
+        // nichts geändert: höchstens einmal je Sekunde ein Lebenszeichen
+        if n > 2 || zuletzt.elapsed() > Duration::from_secs(1) {
+            *g.video_raus.lock().unwrap() = Some(m);
+            zuletzt = Instant::now();
+        }
+        let rest = if offen > 0 { format!(" · {offen} Kacheln folgen") } else { String::new() };
+        *g.video_status.lock().unwrap() = format!("Bildschirm {} × {} · {} kbit/s{rest}{}{}", b.w, b.h, kbit.round(), if hinweis.is_empty() { "" } else { " · " }, hinweis);
+    }
+    Ok(())
+}
+
 /// Prüfwerkzeug: `--video [kamera|bildschirm] [sek]` – nimmt auf, kodiert und speichert das letzte Bild
 pub fn probe(args: &[String]) {
     unsafe {
@@ -435,6 +654,23 @@ pub fn probe(args: &[String]) {
     let art = args.first().cloned().unwrap_or_else(|| "kamera".into());
     let sek: u64 = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(3);
     let wic = fabrik().unwrap();
+    if art == "kacheln" {
+        let mut k = Kacheln::neu();
+        let start = Instant::now();
+        let mut runde = 0;
+        while start.elapsed() < Duration::from_secs(sek) {
+            let t = Instant::now();
+            let Some(b) = (unsafe { bildschirm_voll() }) else { println!("kein Bildschirm"); return };
+            let t_auf = t.elapsed();
+            let (m, offen) = k.nachricht(&wic, &b, 10_000_000, 0.8).unwrap();
+            if runde < 3 || runde % 10 == 0 {
+                println!("{} × {}: Aufnahme {:.1} ms, gesamt {:.1} ms, {} Kacheln, {} Bytes, offen {offen}", b.w, b.h, t_auf.as_secs_f64() * 1000.0, t.elapsed().as_secs_f64() * 1000.0, u16::from_le_bytes([m[5], m[6]]), m.len());
+            }
+            runde += 1;
+            thread::sleep(Duration::from_millis(100));
+        }
+        return;
+    }
     let mut kamera = if art == "kamera" {
         match unsafe { Kamera::oeffnen(liste.first().map(|s| s.as_str()).unwrap_or("")) } {
             Ok(k) => {
@@ -527,5 +763,39 @@ mod tests {
         assert_eq!((k.w, k.h), (160, 90));
         // geringere Qualität = kleiner
         assert!(jpeg_kodieren(&f, &b, 0.2).unwrap().len() < j.len());
+    }
+
+    #[test]
+    fn kacheln_nur_aenderungen() {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        }
+        let f = fabrik().unwrap();
+        let (w, h) = (300u32, 200u32);
+        let mut b = Bild { w, h, bgra: (0..w * h).flat_map(|i| [(i % 7 * 30) as u8, 80, 160, 255]).collect() };
+        let mut k = Kacheln::neu();
+        let mut leinwand = None;
+        // erste Nachricht: alle 5 × 4 Kacheln
+        let (m, offen) = k.nachricht(&f, &b, 1_000_000, 0.9).unwrap();
+        assert_eq!(offen, 0);
+        assert_eq!(u16::from_le_bytes([m[5], m[6]]), 20);
+        assert!(kacheln_anwenden(&f, &mut leinwand, &m));
+        let l = leinwand.as_ref().unwrap();
+        assert_eq!((l.w, l.h), (w, h));
+        // unverändert: nur die zwei Auffrischungs-Kacheln
+        let (m, _) = k.nachricht(&f, &b, 1_000_000, 0.9).unwrap();
+        assert_eq!(u16::from_le_bytes([m[5], m[6]]), 2);
+        // ein Pixel unten rechts geändert: diese Kachel (+ Auffrischung) kommt an
+        let i = (((h - 1) * w + w - 1) * 4) as usize;
+        b.bgra[i..i + 3].copy_from_slice(&[255, 255, 255]);
+        let (m, _) = k.nachricht(&f, &b, 1_000_000, 0.9).unwrap();
+        assert!(u16::from_le_bytes([m[5], m[6]]) >= 1 && u16::from_le_bytes([m[5], m[6]]) <= 3);
+        assert!(kacheln_anwenden(&f, &mut leinwand, &m));
+        let l = leinwand.as_ref().unwrap();
+        assert!(l.bgra[i] > 200 && l.bgra[i + 1] > 200);
+        // knappes Budget: nicht alles auf einmal, Rest folgt
+        let mut k2 = Kacheln::neu();
+        let (_, offen) = k2.nachricht(&f, &b, 1500, 0.9).unwrap();
+        assert!(offen > 0);
     }
 }

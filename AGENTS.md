@@ -100,7 +100,12 @@ Einstellungen `%APPDATA%\Jamcenter\` (`einstellungen.txt`, Passwort per DPAPI; a
   (Bitrate +30 %, höchstens 4 KB am Stück, `video_senden()`) – keine Schübe vor dem Ton. Automatik (`Automatik`, mit dem Nutzer so abgesprochen):
   Start 500 kbit/s, max. 1000, bei Verlust > 0,5 % oder Puffer der Gegenstelle > Minimum + 3 ms ×0,6 (min. 120), sonst alle 4 s +15 %; ist auch
   das Minimum zu viel, 15 s Pause. Qualität/Breite folgen der Bildgröße. Sendet nur mit Gegenstelle; Fenster zu = nichts dekodieren.
-  Prüfen: `jamcenter --video kamera|bildschirm [sek]` (speichert %TEMP%\jamcenter_video.jpg). Weitere Quellen haben eigenen Exklusiv-Schalter
+  **Bildschirm** (1.9.1): volle Auflösung (BitBlt OHNE CAPTUREBLT – das ließ den Mauszeiger flackern), 64×64-Kacheln (`Kacheln`): nur gegenüber
+  dem zuletzt Verschickten geänderte + reihum 2 zur Auffrischung, je Nachricht so viele wie ins Bitraten-Budget passen (Rest folgt), Nachricht
+  'K'+Größe+Kacheln (JPEG q 0,8) im selben `T_VIDEO`-Weg; Sender wartet, bis die vorige Nachricht raus ist; 1×/s Lebenszeichen. Empfänger:
+  `video_rein` ist eine Warteschlange, Kacheln landen auch bei geschlossenem Fenster in der Leinwand (`App.video_bild`), Fenster vergrößerbar.
+  Gemessen 2560×1440: erstes Vollbild ≈ 1 MB (bei 1 Mbit/s ≈ 8 s Aufbau), danach wenige KB je Bild; Aufnahme 35–50 ms (GDI).
+  Prüfen: `jamcenter --video kamera|bildschirm|kacheln [sek]` (speichert %TEMP%\jamcenter_video.jpg). Weitere Quellen haben eigenen Exklusiv-Schalter
   (`zusatz_exklusiv`; ASIO ist immer exklusiv, dort fehlt der Hauptschalter).
 - Testen hier am PC: frisch gebaute exe bekommen keine UDP-Antworten (auch nicht localhost), bis jemand die Windows-Firewall-Abfrage
   „Zugriff zulassen“ bestätigt – Netztests also nur nach Freigabe durch den Nutzer.
