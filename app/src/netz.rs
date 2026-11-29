@@ -489,6 +489,9 @@ struct Netz {
     chat_geholt: Option<Instant>,
     /// Sitzungsgeheimnis vom Server (geht in jedem Hallo zurück)
     geheim: u64,
+    /// Mischpult-Nachrichten: eigene Fassung, Teile der empfangenen ((Art, Fassung) -> Teile)
+    mix_fassung: u32,
+    mix_teile: Option<((u8, u32), Vec<Option<Vec<u8>>>)>,
 }
 
 fn ms_seit(t: Option<Instant>) -> f32 {
@@ -717,7 +720,7 @@ impl Netz {
                     self.stand(st);
                 }
             }
-            T_AUDIO | T_PING => {
+            T_AUDIO | T_PING | T_MIX => {
                 if sitzung == self.d.krypto.sitzung {
                     return;
                 }
@@ -741,11 +744,66 @@ impl Netz {
                 let direkt = !vom_server;
                 if typ == T_AUDIO {
                     self.audio(inhalt);
+                } else if typ == T_MIX {
+                    let k = inhalt.to_vec();
+                    self.mix_empfangen(&k);
                 } else {
                     self.ping(inhalt, von, direkt);
                 }
             }
             _ => {}
+        }
+    }
+
+    /// Mischpult-Nachrichten an die Gegenstelle (direkt oder über den Server), in Teilen ≤ 1000 Bytes
+    fn mix_senden(&mut self) {
+        let g = self.d.geteilt.clone();
+        let liste: Vec<(u8, String)> = std::mem::take(&mut *g.mix_raus.lock().unwrap());
+        let Some(ziel) = ziel_dekodieren(g.ziel.load(Relaxed)) else { return };
+        for (art, text) in liste {
+            self.mix_fassung = self.mix_fassung.wrapping_add(1);
+            let daten = text.as_bytes();
+            let teile = daten.len().div_ceil(1000).clamp(1, 64);
+            for (t, stueck) in daten.chunks(1000).take(teile).enumerate() {
+                self.klar.clear();
+                self.klar.push(art);
+                self.klar.extend_from_slice(&self.mix_fassung.to_le_bytes());
+                self.klar.push(t as u8);
+                self.klar.push(teile as u8);
+                self.klar.extend_from_slice(stueck);
+                let krypto = self.d.krypto.clone();
+                krypto.versiegeln(T_MIX, &self.klar, &mut self.raus);
+                self.senden(ziel);
+            }
+        }
+    }
+
+    fn mix_empfangen(&mut self, k: &[u8]) {
+        let mut l = Leser::neu(k, 0);
+        let (Some(art), Some(fassung), Some(teil), Some(teile)) = (l.u8(), l.u32(), l.u8(), l.u8()) else { return };
+        if teile == 0 || teil >= teile || art > 1 {
+            return;
+        }
+        let schluessel = (art, fassung);
+        if self.mix_teile.as_ref().map(|m| m.0) != Some(schluessel) {
+            self.mix_teile = Some((schluessel, vec![None; teile as usize]));
+        }
+        let Some((_, v)) = self.mix_teile.as_mut() else { return };
+        if v.len() != teile as usize {
+            return;
+        }
+        v[teil as usize] = Some(l.rest().to_vec());
+        if v.iter().all(|t| t.is_some()) {
+            let daten: Vec<u8> = v.iter().flat_map(|t| t.clone().unwrap_or_default()).collect();
+            self.mix_teile = None;
+            if let Ok(text) = String::from_utf8(daten) {
+                let g = &self.d.geteilt;
+                if art == 0 {
+                    *g.fern_mix.lock().unwrap() = Some(text);
+                } else {
+                    *g.fern_setzen.lock().unwrap() = Some(text);
+                }
+            }
         }
     }
 
@@ -1003,6 +1061,7 @@ impl Netz {
         }
         g.server_ziel.store(ziel_kodieren(self.server), Relaxed);
         self.chat_senden(jetzt);
+        self.mix_senden();
 
         // Pings: über den Server und direkt (Lochstanzen)
         let direkt_ok = ms_seit(self.direkt_zuletzt) < 1200.0;
@@ -1160,6 +1219,8 @@ pub fn laufen(d: NetzDaten, empfang: Empfang) {
         chat_offen: Vec::new(),
         chat_geholt: None,
         geheim: 0,
+        mix_fassung: 0,
+        mix_teile: None,
     };
     let mut buf = [0u8; 2048];
     while !n.d.geteilt.stop.load(Relaxed) {

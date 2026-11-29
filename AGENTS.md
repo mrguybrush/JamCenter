@@ -79,6 +79,21 @@ Einstellungen `%APPDATA%\Jamcenter\` (`einstellungen.txt`, Passwort per DPAPI; a
   Pakete `T_CHAT` (App→Server, Kennung gegen Doppelte, Wiederholung bis zur Bestätigung, 10 Versuche), `T_CHAT_DATEN` (Server→alle,
   auch Absender = Bestätigung), `T_CHAT_HOLEN` (Lücken/Verlauf ab Folgenummer); `Stand.chat` = letzte Folgenummer (fehlt bei alten Servern
   → „Server kann noch keinen Chat“). App übernimmt nur lückenlos (`netz.rs` `chat_daten`). Test: `KB_CHAT="Text|Text2" jamcenter --test …`.
+- **Protokoll 2 / Sicherheit** (1.8.0, 2026-11-29, nach einer Sicherheitsprüfung): Raumkennung = SHA-256 „Jamcenter-Raum2|“ + Schlüssel
+  (Raumname UND Passwort; falsches Passwort = anderer Raum, Aufnahme-Umgehung der Verschlüsselung damit zu). Server vergibt je Mitglied
+  ein Geheimnis (`Stand.geheim`, zurück im Hallo) – Adresswechsel einer Sitzung nur damit. Ablage: Zugangsschlüssel = `aufnahme_kennung()`
+  (nur per TCP „JAMCENTER 2 …“), Ordner auf dem Server = `protokoll::ablage_ordner()` (Hash; steht in UDP/Stand); alte Ordner benennt der
+  Relay beim ersten Zugriff um. Hochladen nur von der IP eines gerade verbundenen Mitglieds mit diesem Ordner (`ordner_melden()`), je Ordner
+  2 GB, insgesamt 20 GB, 16 TCP-Verbindungen. Relay prüft Aufnahme-Zeitstempel, WAV-Kopf (Absturz), 4000 Pakete/s je IP, 8 Räume je IP;
+  Protokoll-1-Apps bekommen „veraltet“ (`veraltet_v1()`). Service-Datei zusätzlich abgeschottet (SystemCallFilter, IPAddressDeny=localhost,
+  ProtectProc …), Echtzeit-Priorität bleibt (Latenz). App: Dateinamen aus der Server-Liste nur über `aufnahmen::name_sicher()`.
+- **1.8.0 außerdem:** „Weitere Quellen“ schaltet keine Kanäle mehr ab (Hauptkanäle bleiben, neue Quellen an, Mischpult bleibt offen und wird
+  neu aufgebaut, `mischpult_neu_aufbauen()`), BPM-Feld zum Eintippen (`bpm_eingabe()`, Enter = IDOK abgefangen), neuer Raum = 100 BPM 4er
+  (`METRONOM_VORGABE`), **Stimmgerät** (Knopf im Kopf, `stimmen.rs` YIN, Ring `anzeige.stimm*`, Kanal oder Summe, rein lesend),
+  **Monitor** im Mischpult (eigene Sendemischung im eigenen Ausgang, Ring `monitor_ring`, `Wiedergabe::monitor_mischen`, nur gleiche Rate),
+  **Mischpult der Gegenstelle** (Knopf „Gegenstelle →“): beide melden alle 0,3 s bei Änderung bzw. alle 3 s ihren Mix-Text samt Kanalnamen
+  (`T_MIX` Art 0, in Teilen ≤ 1000 Bytes, E2E), Bedienung des Fern-Mischpults geht als Art 1 zurück und wird dort sofort übernommen
+  (`mix_abgleich()`, Kopie der Fern-Regler in `App.fern`, Mischpult/Effekte lesen über `mp_g()`).
 - Testen hier am PC: frisch gebaute exe bekommen keine UDP-Antworten (auch nicht localhost), bis jemand die Windows-Firewall-Abfrage
   „Zugriff zulassen“ bestätigt – Netztests also nur nach Freigabe durch den Nutzer.
 - Stolperstein (2026-11-27): `DrawTextW` nie mit leerem Text aufrufen (leerer Vec = ungültiger Zeiger → seltener Absturz 0xC000041D in USER32).

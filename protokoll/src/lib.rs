@@ -46,6 +46,8 @@ pub const T_CHAT_DATEN: u8 = 0x0B;
 pub const T_CHAT_INHALT: u8 = 0x12;
 pub const T_AUDIO: u8 = 0x10;
 pub const T_PING: u8 = 0x11;
+/// App -> App: Mischpult-Stand (Art 0) bzw. Mischpult-Änderung der Gegenstelle (Art 1), in Teilen
+pub const T_MIX: u8 = 0x13;
 
 pub const STATUS_OK: u8 = 0;
 pub const STATUS_VOLL: u8 = 1;

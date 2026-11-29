@@ -325,6 +325,10 @@ pub struct Geteilt {
     pub chat_raus: Mutex<Vec<String>>,
     /// Namen der anderen im Raum (laut Server)
     pub online: Mutex<Vec<String>>,
+    /// Mischpult der Gegenstelle: zu senden (Art, Text), empfangener Stand, empfangene Änderung
+    pub mix_raus: Mutex<Vec<(u8, String)>>,
+    pub fern_mix: Mutex<Option<String>>,
+    pub fern_setzen: Mutex<Option<String>>,
     /// Wunsch der Oberfläche: (an, Ablage-Kennung, Name, Klangform des Metronoms falls mit aufnehmen)
     pub aufnahme_wunsch: Mutex<Option<(bool, [u8; 32], String, Option<u8>)>>,
 }
@@ -426,6 +430,9 @@ impl Geteilt {
             chat: Mutex::new(Chat::default()),
             chat_raus: Mutex::new(Vec::new()),
             online: Mutex::new(Vec::new()),
+            mix_raus: Mutex::new(Vec::new()),
+            fern_mix: Mutex::new(None),
+            fern_setzen: Mutex::new(None),
             aufnahme_an: AtomicBool::new(false),
             aufnahme_start: AtomicU64::new(0),
             aufnahme_name: Mutex::new(String::new()),

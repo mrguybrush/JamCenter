@@ -67,6 +67,10 @@ const ID_CHAT: i32 = 156;
 const ID_STIMM: i32 = 157;
 const ID_ST_KANAL: i32 = 4100;
 const ID_MP_MONITOR: i32 = 903;
+const ID_MP_FERN: i32 = 904;
+/// Trenner im Mischpult-Text an die Gegenstelle: Namen (\u{1f}-getrennt) \u{1e} Mix-Text
+const MIX_NAMEN_ENDE: char = '\u{1e}';
+const MIX_NAMEN_TRENNER: char = '\u{1f}';
 // Chatfenster
 const ID_CH_VERLAUF: i32 = 4000;
 const ID_CH_EINGABE: i32 = 4001;
@@ -1010,6 +1014,17 @@ struct App {
     ch: Option<ChatFenster>,
     st: Option<StimmFenster>,
     stimm_knopf: HWND,
+    /// Mischpult der Gegenstelle: angezeigt?, ihre Regler (Kopie), Kanalnamen, letzter Stand von ihr,
+    /// zuletzt an sie geschickte Änderung (Text, Zeit), letzte eigene Bedienung
+    mp_fern: bool,
+    fern: Arc<Geteilt>,
+    fern_namen: Vec<String>,
+    fern_text: String,
+    fern_gesendet: (String, Instant),
+    fern_bedient: Option<Instant>,
+    /// eigener Stand für die Gegenstelle: zuletzt gesendet (Text, Zeit), letzte Prüfung
+    mix_gemeldet: (String, Instant),
+    mix_geprueft: Instant,
     chat_knopf: HWND,
     chat_gelesen: usize,
     chat_gen: u32,
@@ -1760,6 +1775,7 @@ impl App {
         self.spur_takt();
         self.anhoeren_takt();
         self.chat_takt();
+        self.mix_abgleich();
         if self.takt % 2 == 0 {
             self.stimm_takt();
         }
@@ -1790,12 +1806,14 @@ impl App {
             self.m_takt_anz = takt;
             let _ = InvalidateRect(self.hwnd, Some(&self.m_punkte), false);
         }
-        if self.sitzung.is_some() && self.mp.as_ref().is_some_and(|mp| *a.kanal_namen.lock().unwrap() != mp.namen && !a.kanal_namen.lock().unwrap().is_empty()) {
+        if !self.mp_fern && self.sitzung.is_some() && self.mp.as_ref().is_some_and(|mp| *a.kanal_namen.lock().unwrap() != mp.namen && !a.kanal_namen.lock().unwrap().is_empty()) {
             self.mischpult_neu_aufbauen();
         }
         if let Some(mp) = &mut self.mp {
+            let fern = self.mp_fern;
             for (i, anz) in mp.anz.iter_mut().enumerate() {
-                *anz = a.kanal_pegel[i].nehmen().max(*anz * 0.82);
+                // Pegel der Gegenstelle kennen wir nicht
+                *anz = if fern { 0.0 } else { a.kanal_pegel[i].nehmen().max(*anz * 0.82) };
             }
             for r in &mp.meter {
                 let _ = InvalidateRect(mp.hwnd, Some(r), false);
@@ -2005,7 +2023,7 @@ impl App {
         if let Some(ef) = self.ef.take() {
             let _ = DestroyWindow(ef.hwnd);
             let _ = DeleteObject(ef.bg);
-            self.geteilt.anzeige.spektrum_kanal.store(u32::MAX, Relaxed);
+            self.mp_g().anzeige.spektrum_kanal.store(u32::MAX, Relaxed);
         }
         if let Some(mp) = self.mp.take() {
             let _ = DestroyWindow(mp.hwnd);
@@ -2033,22 +2051,128 @@ impl App {
     }
 
     unsafe fn mischpult_geaendert(&mut self) {
-        self.geteilt.regler.kanaele_vorgabe.store(false, Relaxed);
-        self.einst.kanaele_merken(&self.geteilt);
+        if self.mp_fern {
+            // geht über den Abgleich in mix_abgleich() an die Gegenstelle
+            self.fern_bedient = Some(Instant::now());
+        } else {
+            self.geteilt.regler.kanaele_vorgabe.store(false, Relaxed);
+            self.einst.kanaele_merken(&self.geteilt);
+        }
         self.fx_knoepfe_markieren();
+    }
+
+    /// Regler des angezeigten Mischpults (eigene oder die Kopie der Gegenstelle)
+    fn mp_g(&self) -> Arc<Geteilt> {
+        if self.mp_fern {
+            self.fern.clone()
+        } else {
+            self.geteilt.clone()
+        }
+    }
+
+    /// Mischpult-Abgleich mit der Gegenstelle (alle 40 ms aus dem Takt)
+    unsafe fn mix_abgleich(&mut self) {
+        let g = self.geteilt.clone();
+        let da = self.sitzung.is_some() && g.anzeige.partner_da.load(Relaxed);
+        if !da {
+            if self.mp_fern {
+                self.mp_fern = false;
+                if self.mp.is_some() {
+                    self.mischpult_neu_aufbauen();
+                }
+            }
+            self.fern_namen.clear();
+            self.mix_gemeldet.0.clear();
+            return;
+        }
+        // eigenen Stand melden: bei Änderung (Prüfung alle 300 ms), sonst alle 3 s
+        if self.mix_geprueft.elapsed() >= Duration::from_millis(300) {
+            self.mix_geprueft = Instant::now();
+            let n = (g.anzeige.kanal_anzahl.load(Relaxed) as usize).clamp(1, MAX_KANAELE);
+            let namen: Vec<String> = g.anzeige.kanal_namen.lock().unwrap().iter().take(n).cloned().collect();
+            let text = format!("{}{MIX_NAMEN_ENDE}{}", namen.join(&MIX_NAMEN_TRENNER.to_string()), gemeinsam::mix_text(&g, n));
+            if text != self.mix_gemeldet.0 || self.mix_gemeldet.1.elapsed() > Duration::from_secs(3) {
+                g.mix_raus.lock().unwrap().push((0, text.clone()));
+                self.mix_gemeldet = (text, Instant::now());
+            }
+        }
+        // Stand der Gegenstelle
+        let stand = g.fern_mix.lock().unwrap().take();
+        if let Some(t) = stand {
+            if let Some((namen, mix)) = t.split_once(MIX_NAMEN_ENDE) {
+                let namen: Vec<String> = namen.split(MIX_NAMEN_TRENNER).map(String::from).take(MAX_KANAELE).collect();
+                let neu_namen = namen != self.fern_namen;
+                self.fern_namen = namen.clone();
+                self.fern.anzeige.kanal_anzahl.store(namen.len() as u32, Relaxed);
+                *self.fern.anzeige.kanal_namen.lock().unwrap() = namen.clone();
+                // während man selbst am Fern-Mischpult dreht, nicht dazwischenfunken
+                let bedient = self.fern_bedient.is_some_and(|t| t.elapsed() < Duration::from_millis(1500));
+                if !bedient {
+                    gemeinsam::mix_anwenden(&self.fern, mix, namen.len());
+                    self.fern_text = gemeinsam::mix_text(&self.fern, namen.len());
+                    if self.mp_fern && self.mp.is_some() {
+                        if neu_namen {
+                            self.mischpult_neu_aufbauen();
+                        } else {
+                            self.mischpult_auffrischen();
+                        }
+                    }
+                }
+            }
+        }
+        // Änderung von der Gegenstelle an unserem Mischpult
+        let setzen = g.fern_setzen.lock().unwrap().take();
+        if let Some(t) = setzen {
+            let mix = t.split_once(MIX_NAMEN_ENDE).map(|x| x.1).unwrap_or(&t);
+            let n = (g.anzeige.kanal_anzahl.load(Relaxed) as usize).clamp(1, MAX_KANAELE);
+            self.einst.stereo = gemeinsam::mix_anwenden(&g, mix, n);
+            self.einst.kanaele_merken(&g);
+            self.einst.speichern();
+            if let Some(c) = &self.c {
+                schalter_setzen(c.stereo, self.einst.stereo);
+            }
+            if !self.mp_fern && self.mp.is_some() {
+                self.mischpult_auffrischen();
+            }
+            self.mix_geprueft = Instant::now() - Duration::from_secs(1);
+        }
+        // eigene Bedienung des Fern-Mischpults an die Gegenstelle
+        if self.mp_fern && !self.fern_namen.is_empty() {
+            let n = self.fern_namen.len();
+            let jetzt = gemeinsam::mix_text(&self.fern, n);
+            let geaendert = jetzt != self.fern_gesendet.0;
+            let offen = jetzt != self.fern_text && self.fern_gesendet.1.elapsed() > Duration::from_secs(1);
+            if (geaendert && self.fern_gesendet.1.elapsed() > Duration::from_millis(120)) || offen {
+                g.mix_raus.lock().unwrap().push((1, jetzt.clone()));
+                self.fern_gesendet = (jetzt, Instant::now());
+            }
+        }
+    }
+
+    /// Zwischen eigenem Mischpult und dem der Gegenstelle umschalten
+    unsafe fn mischpult_fern_umschalten(&mut self) {
+        if !self.mp_fern && self.fern_namen.is_empty() {
+            let h = self.mp.as_ref().map_or(self.hwnd, |m| m.hwnd);
+            hinweis(h, "Die Gegenstelle meldet (noch) kein Mischpult – erst verbinden. Beide brauchen Jamcenter 1.8 oder neuer.");
+            return;
+        }
+        self.mp_fern = !self.mp_fern;
+        self.fern_bedient = None;
+        self.fern_gesendet = (self.fern_text.clone(), Instant::now());
+        self.mischpult_neu_aufbauen();
     }
 
     /// FX-Knöpfe der Kanäle rot, wenn dort ein Effekt an ist
     unsafe fn fx_knoepfe_markieren(&self) {
         let Some(mp) = &self.mp else { return };
         for (c, s) in mp.streifen.iter().enumerate() {
-            art_setzen(s.fx, K_GEWAEHLT, self.geteilt.regler.fx[c].aktiv());
+            art_setzen(s.fx, K_GEWAEHLT, self.mp_g().regler.fx[c].aktiv());
         }
     }
 
     /// Alle Steuerelemente des Mischpults auf die Regler setzen (nach Preset/Stereo-Wechsel)
     unsafe fn mischpult_auffrischen(&mut self) {
-        let g = self.geteilt.clone();
+        let g = self.mp_g();
         let stereo = g.regler.stereo.load(Relaxed);
         let Some(mp) = &self.mp else { return };
         let mut texte = Vec::new();
@@ -2087,9 +2211,9 @@ impl App {
             let _ = SetForegroundWindow(mp.hwnd);
             return;
         }
-        let g = self.geteilt.clone();
+        let g = self.mp_g();
         let mut namen = g.anzeige.kanal_namen.lock().unwrap().clone();
-        if namen.is_empty() || self.sitzung.is_none() {
+        if !self.mp_fern && (namen.is_empty() || self.sitzung.is_none()) {
             namen = if self.asio() {
                 self.asio_ein.iter().enumerate().map(|(i, n)| if n.is_empty() { format!("Eingang {}", i + 1) } else { n.clone() }).collect()
             } else {
@@ -2114,7 +2238,14 @@ impl App {
         let stil = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
         let mut r = RECT { left: 0, top: 0, right: self.p(breite), bottom: self.p(hoehe) };
         let _ = AdjustWindowRectEx(&mut r, stil, false, WINDOW_EX_STYLE(0));
-        let titel = if self.asio() { format!("Jamcenter – Mischpult ({})", self.einst.treiber) } else { "Jamcenter – Mischpult".to_string() };
+        let partner = self.geteilt.anzeige.partner.lock().unwrap().clone();
+        let titel = if self.mp_fern {
+            format!("Jamcenter – Mischpult der Gegenstelle „{partner}“ (du steuerst es)")
+        } else if self.asio() {
+            format!("Jamcenter – Mischpult ({})", self.einst.treiber)
+        } else {
+            "Jamcenter – Mischpult".to_string()
+        };
         let Ok(fenster) = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             w!("JamcenterMischpult"),
@@ -2139,9 +2270,16 @@ impl App {
         let preset = self.auswahl_in(fenster, (80, 18, 220, 0), ID_PRESET, true);
         self.knopf_in(fenster, "Speichern", (308, 17, 96, 28), ID_PRESET_SPEICHERN, K_GEWAEHLT, f);
         self.knopf_in(fenster, "Löschen", (410, 17, 84, 28), ID_PRESET_LOESCHEN, 0, f);
-        // Monitor: die eigene Sendemischung im eigenen Ausgang hören
-        self.schalter_in(fenster, "Monitor", (510, 19, 112, 26), ID_MP_MONITOR, g.regler.monitor.load(Relaxed));
-        self.label_in(fenster, "Mischung vor dem Verschicken – ohne zusätzliche Latenz. FX = Equalizer, Kompressor, Hall je Eingang.", (632, 14, breite - 648, 34), C_TEXT2, fk);
+        // Monitor: die eigene Sendemischung im eigenen Ausgang hören (nur beim eigenen Mischpult)
+        if !self.mp_fern {
+            self.schalter_in(fenster, "Monitor", (506, 19, 108, 26), ID_MP_MONITOR, self.geteilt.regler.monitor.load(Relaxed));
+        }
+        let fern_text = if self.mp_fern { "← Mein Mischpult" } else { "Gegenstelle →" };
+        self.knopf_in(fenster, fern_text, (622, 17, 150, 28), ID_MP_FERN, if self.mp_fern { K_PRIMAER } else { K_GEWAEHLT }, self.font_fett);
+        if breite > 1000 {
+            let info = if self.mp_fern { "Änderungen gelten sofort bei der Gegenstelle." } else { "Mischung vor dem Verschicken – ohne zusätzliche Latenz. FX = Equalizer, Kompressor, Hall je Eingang." };
+            self.label_in(fenster, info, (782, 14, breite - 798, 34), C_TEXT2, fk);
+        }
         let stereo = g.regler.stereo.load(Relaxed);
         let mut streifen = Vec::new();
         let mut meter = Vec::new();
@@ -2183,7 +2321,7 @@ impl App {
     }
 
     unsafe fn mischpult_nachricht(&mut self, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
-        let g = self.geteilt.clone();
+        let g = self.mp_g();
         let r = &g.regler;
         match msg {
             WM_VSCROLL | WM_HSCROLL => {
@@ -2209,7 +2347,11 @@ impl App {
                 let code = ((wp.0 >> 16) & 0xFFFF) as u32;
                 let h = HWND(lp.0 as _);
                 if id == ID_MP_MONITOR {
-                    r.monitor.store(schalter(h), Relaxed);
+                    self.geteilt.regler.monitor.store(schalter(h), Relaxed);
+                    return Some(LRESULT(0));
+                }
+                if id == ID_MP_FERN && code == BN_CLICKED {
+                    self.mischpult_fern_umschalten();
                     return Some(LRESULT(0));
                 }
                 if id >= MP_ID {
@@ -2240,7 +2382,10 @@ impl App {
                         let liste = gemeinsam::presets_laden();
                         if let Some((name, mix)) = liste.get(sel.max(0) as usize) {
                             let n = self.mp.as_ref()?.streifen.len();
-                            self.einst.stereo = gemeinsam::mix_anwenden(&g, mix, n);
+                            let stereo = gemeinsam::mix_anwenden(&g, mix, n);
+                            if !self.mp_fern {
+                                self.einst.stereo = stereo;
+                            }
                             self.einst.mix_preset = name.clone();
                             self.mischpult_auffrischen();
                             self.mischpult_geaendert();
@@ -2329,8 +2474,8 @@ impl App {
             ef.kanal = c;
             ef.anz = [0.0; 3];
             ef.balken.fill(-120.0);
-            self.geteilt.anzeige.spektrum_kanal.store(c as u32, Relaxed);
             let h = ef.hwnd;
+            self.mp_g().anzeige.spektrum_kanal.store(c as u32, Relaxed);
             self.effekte_anzeigen();
             let _ = SetForegroundWindow(h);
             return;
@@ -2451,14 +2596,14 @@ impl App {
             bg: HBITMAP::default(),
             balken: vec![-120.0; SPEKTRUM_BAENDER],
         });
-        self.geteilt.anzeige.spektrum_kanal.store(c as u32, Relaxed);
+        self.mp_g().anzeige.spektrum_kanal.store(c as u32, Relaxed);
         self.effekte_anzeigen();
         let _ = ShowWindow(fenster, SW_SHOW);
     }
 
     /// Alle Steuerelemente des Effektfensters auf den Kanal setzen
     unsafe fn effekte_anzeigen(&mut self) {
-        let g = self.geteilt.clone();
+        let g = self.mp_g();
         let Some(ef) = &self.ef else { return };
         let c = ef.kanal;
         let fx = &g.regler.fx[c];
@@ -2489,7 +2634,7 @@ impl App {
     }
 
     unsafe fn effekte_malen(&mut self) {
-        let g = self.geteilt.clone();
+        let g = self.mp_g();
         let radius_karte = self.p(14);
         if let Some(ef) = &mut self.ef {
             if ef.bg.0.is_null() {
@@ -2622,7 +2767,7 @@ impl App {
 
     /// Nach einer Änderung im Effektfenster: Abschnitt einschalten, Anzeige neu
     unsafe fn effekt_geaendert(&mut self, abschnitt: u8) {
-        let g = self.geteilt.clone();
+        let g = self.mp_g();
         let Some(ef) = &self.ef else { return };
         let fx = &g.regler.fx[ef.kanal];
         let (schalter_h, flag) = match abschnitt {
@@ -2638,7 +2783,7 @@ impl App {
     }
 
     unsafe fn effekte_nachricht(&mut self, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
-        let g = self.geteilt.clone();
+        let g = self.mp_g();
         let xy = |lp: LPARAM| ((lp.0 & 0xFFFF) as i16 as i32, ((lp.0 >> 16) & 0xFFFF) as i16 as i32);
         let drin = |r: &RECT, x: i32, y: i32| x >= r.left && x < r.right && y >= r.top && y < r.bottom;
         match msg {
@@ -2793,7 +2938,7 @@ impl App {
                 if let Some(ef) = self.ef.take() {
                     let _ = DestroyWindow(ef.hwnd);
                     let _ = DeleteObject(ef.bg);
-            self.geteilt.anzeige.spektrum_kanal.store(u32::MAX, Relaxed);
+            self.mp_g().anzeige.spektrum_kanal.store(u32::MAX, Relaxed);
                 }
                 self.einst.speichern();
                 Some(LRESULT(0))
@@ -3306,7 +3451,8 @@ impl App {
 
     /// Frequenzanzeige im Equalizer: letzte 4096 Proben nach dem EQ -> Balken je Band
     unsafe fn spektrum_rechnen(&mut self) {
-        let g = self.geteilt.clone();
+        // beim Fern-Mischpult gibt es keine Frequenzanzeige (bleibt leer)
+        let g = self.mp_g();
         let a = &g.anzeige;
         let Some(ef) = &mut self.ef else { return };
         let n = gemeinsam::SPEKTRUM_N;
@@ -4263,6 +4409,14 @@ pub fn ausfuehren() {
             ch: None,
             st: None,
             stimm_knopf: HWND::default(),
+            mp_fern: false,
+            fern: Arc::new(Geteilt::neu()),
+            fern_namen: Vec::new(),
+            fern_text: String::new(),
+            fern_gesendet: (String::new(), Instant::now()),
+            fern_bedient: None,
+            mix_gemeldet: (String::new(), Instant::now()),
+            mix_geprueft: Instant::now(),
             chat_knopf: HWND::default(),
             chat_gelesen: 0,
             chat_gen: 0,
