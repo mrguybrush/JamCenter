@@ -50,9 +50,10 @@ pub fn laufen(args: &[String]) {
         krypto: krypto.clone(),
         geteilt: g.clone(),
         server,
-        raum: netz::raum_kennung(&raum),
+        raum: netz::raum_kennung(&raum, &passwort),
         raum_name: raum.clone(),
         name: name.clone(),
+        ordner: netz::ablage_ordner(&raum, &passwort),
     };
     let gn = g.clone();
     let t_netz = thread::spawn(move || netz::laufen(d, Empfang::neu(prod, gn)));
@@ -163,7 +164,7 @@ pub fn laufen(args: &[String]) {
             let s = start.elapsed().as_secs();
             let kennung = netz::aufnahme_kennung(&raum, &passwort);
             if s == 3 {
-                *g.aufnahme_wunsch.lock().unwrap() = Some((true, kennung, "2026_12_01_1538".into(), Some(0)));
+                *g.aufnahme_wunsch.lock().unwrap() = Some((true, protokoll::ablage_ordner(&kennung), "2026_12_01_1538".into(), Some(0)));
             } else if s + 2 == dauer {
                 *g.aufnahme_wunsch.lock().unwrap() = Some((false, kennung, String::new(), None));
             }

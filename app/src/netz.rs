@@ -29,17 +29,23 @@ fn normalisieren(raum: &str) -> String {
     raum.trim().to_lowercase()
 }
 
-/// Raumkennung für den Server: nur aus dem Namen (so kann die App melden,
-/// wenn das Passwort der Gegenstelle nicht passt).
-pub fn raum_kennung(raum: &str) -> [u8; 32] {
+/// Raumkennung für den Server: aus Raumname UND Passwort (seit Protokoll 2). Wer das Passwort
+/// nicht kennt, landet in einem anderen Raum – er kann weder zuhören noch Aufnahmen starten.
+pub fn raum_kennung(raum: &str, passwort: &str) -> [u8; 32] {
     let mut h = Sha256::new();
-    h.update(b"Klangbruecke-Raum|");
-    h.update(normalisieren(raum).as_bytes());
+    h.update(b"Jamcenter-Raum2|");
+    h.update(schluessel(raum, passwort));
     h.finalize().into()
 }
 
+/// Ablage-Ordner des Raums auf dem Server (nur der steht in UDP-Paketen, nie der Zugangsschlüssel)
+pub fn ablage_ordner(raum: &str, passwort: &str) -> [u8; 32] {
+    protokoll::ablage_ordner(&aufnahme_kennung(raum, passwort))
+}
+
 /// Schlüssel aus Passwort und Raumname (PBKDF2, 100 000 Runden)
-/// Ablage-Kennung der Aufnahmen: hängt an Raumname UND Passwort (der Server kennt beides nicht)
+/// Zugangsschlüssel der Ablage (Aufnahmen/Spuren): hängt an Raumname UND Passwort. Geht nur per
+/// TCP an den Server (Liste, Download, Hochladen, Löschen), der Ordner dort ist sein Hash.
 pub fn aufnahme_kennung(raum: &str, passwort: &str) -> [u8; 32] {
     let mut h = Sha256::new();
     h.update(b"Jamcenter-Aufnahme|");
@@ -48,9 +54,18 @@ pub fn aufnahme_kennung(raum: &str, passwort: &str) -> [u8; 32] {
 }
 
 pub fn schluessel(raum: &str, passwort: &str) -> [u8; 32] {
-    let salz = format!("Klangbruecke-Schluessel|{}", normalisieren(raum));
+    // zuletzt berechneten merken (PBKDF2 dauert spürbar, die Oberfläche fragt öfter)
+    static LETZTER: std::sync::Mutex<Option<(String, String, [u8; 32])>> = std::sync::Mutex::new(None);
+    let raum = normalisieren(raum);
+    if let Some((r, p, k)) = LETZTER.lock().unwrap().as_ref() {
+        if *r == raum && p == passwort {
+            return *k;
+        }
+    }
+    let salz = format!("Klangbruecke-Schluessel|{raum}");
     let mut k = [0u8; 32];
     pbkdf2::pbkdf2_hmac::<Sha256>(passwort.as_bytes(), salz.as_bytes(), 100_000, &mut k);
+    *LETZTER.lock().unwrap() = Some((raum, passwort.to_string(), k));
     k
 }
 
@@ -371,6 +386,8 @@ pub struct NetzDaten {
     pub raum: [u8; 32],
     pub raum_name: String,
     pub name: String,
+    /// Ablage-Ordner des Raums (wird im Hallo gemeldet)
+    pub ordner: [u8; 32],
 }
 
 struct Qos(windows::Win32::Foundation::HANDLE);
@@ -468,6 +485,8 @@ struct Netz {
     chat_offen: Vec<(u32, Vec<u8>, String, Option<Instant>, u32)>,
     /// letzte Anfrage nach fehlenden Nachrichten
     chat_geholt: Option<Instant>,
+    /// Sitzungsgeheimnis vom Server (geht in jedem Hallo zurück)
+    geheim: u64,
 }
 
 fn ms_seit(t: Option<Instant>) -> f32 {
@@ -516,7 +535,7 @@ impl Netz {
     }
 
     fn hallo_senden(&mut self) {
-        let h = Hallo { raum: self.d.raum, keks: self.keks, name: self.d.name.clone(), lokal: self.lokal.clone(), zeit: uhr_us() };
+        let h = Hallo { raum: self.d.raum, keks: self.keks, name: self.d.name.clone(), lokal: self.lokal.clone(), zeit: uhr_us(), geheim: self.geheim, ordner: self.d.ordner };
         h.schreiben(&mut self.raus, self.d.krypto.sitzung);
         match self.server {
             Some(s) => self.senden(s),
@@ -612,6 +631,9 @@ impl Netz {
             if self.spur_offen.as_ref().is_some_and(|w| (sp.an == w.0 .0 && sp.stand != w.1) || (!w.0 .0 && !sp.an)) {
                 self.spur_offen = None;
             }
+        }
+        if st.status == STATUS_OK && st.geheim != 0 {
+            self.geheim = st.geheim;
         }
         if st.status == STATUS_OK {
             *g.online.lock().unwrap() = st.andere.iter().map(|t| t.name.clone()).collect();
@@ -1066,7 +1088,7 @@ impl Netz {
                     "Verbinde mit dem Server …".into()
                 }
             } else if self.akt_sitzung.is_none() {
-                format!("Im Raum „{}“ – warte auf die Gegenstelle …", self.d.raum_name)
+                format!("Im Raum „{}“ – warte auf die Gegenstelle (gleiches Passwort) …", self.d.raum_name)
             } else if self.krypto_fehler > 20 && ms_seit(self.krypto_ok) > 2000.0 {
                 format!("„{partner}“ ist da, aber das Passwort stimmt nicht überein.")
             } else {
@@ -1135,6 +1157,7 @@ pub fn laufen(d: NetzDaten, empfang: Empfang) {
         spur_offen: None,
         chat_offen: Vec::new(),
         chat_geholt: None,
+        geheim: 0,
     };
     let mut buf = [0u8; 2048];
     while !n.d.geteilt.stop.load(Relaxed) {

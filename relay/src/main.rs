@@ -23,6 +23,10 @@ use std::time::{Duration, Instant};
 
 const ZEITLIMIT: Duration = Duration::from_secs(6);
 const MAX_RAEUME: usize = 500;
+/// so viele Räume darf eine IP-Adresse gleichzeitig belegen
+const MAX_RAEUME_JE_IP: usize = 8;
+/// so viele Pakete je Sekunde nimmt ein Socket von einer IP-Adresse an (Ton ≈ 400–800/s)
+const MAX_PAKETE_JE_IP: u32 = 4000;
 /// Chat-Verlauf eines leeren Raums so lange aufheben
 const CHAT_AUFHEBEN: Duration = Duration::from_secs(12 * 3600);
 
@@ -35,6 +39,10 @@ struct ChatVerlauf {
 
 struct Mitglied {
     sitzung: u64,
+    /// beim Beitritt vergeben; nur wer es kennt, darf die Sitzung auf eine neue Adresse umziehen
+    geheim: u64,
+    /// Ablage-Ordner, den die App meldet (Aufnahmen/Spuren nur dorthin)
+    ordner: [u8; 32],
     adresse: SocketAddr,
     sock: usize,
     name: String,
@@ -101,14 +109,14 @@ impl Server {
             .filter(|m| m.sitzung != fuer.sitzung)
             .map(|m| Teilnehmer { sitzung: m.sitzung, name: m.name.clone(), oeffentlich: m.adresse, lokal: m.lokal.clone() })
             .collect();
-        Stand { status: STATUS_OK, du: fuer.adresse, andere, zeit_app, zeit_server: self.uhr(), metronom, aufnahme: aufnahme.clone(), spur: spur.clone(), chat: Some(chat) }.schreiben(antwort);
+        Stand { status: STATUS_OK, du: fuer.adresse, andere, zeit_app, zeit_server: self.uhr(), metronom, aufnahme: aufnahme.clone(), spur: spur.clone(), chat: Some(chat), geheim: fuer.geheim }.schreiben(antwort);
     }
 
     /// Kopie der Mitglieder eines Raums (zum Senden ohne gehaltene Sperre)
     fn mitglieder_kopie(z: &Zustand, raum: &[u8; 32]) -> Vec<Mitglied> {
         z.raeume
             .get(raum)
-            .map(|m| m.iter().map(|x| Mitglied { sitzung: x.sitzung, adresse: x.adresse, sock: x.sock, name: x.name.clone(), lokal: x.lokal.clone(), zuletzt: x.zuletzt }).collect())
+            .map(|m| m.iter().map(|x| Mitglied { sitzung: x.sitzung, geheim: x.geheim, ordner: x.ordner, adresse: x.adresse, sock: x.sock, name: x.name.clone(), lokal: x.lokal.clone(), zuletzt: x.zuletzt }).collect())
             .unwrap_or_default()
     }
 
@@ -127,6 +135,11 @@ impl Server {
         }
     }
 
+    /// Ablage-Ordner des Mitglieds (aus seinem Hallo)
+    fn ordner_von(z: &Zustand, raum: &[u8; 32], sitzung: u64) -> Option<[u8; 32]> {
+        z.raeume.get(raum)?.iter().find(|m| m.sitzung == sitzung).map(|m| m.ordner)
+    }
+
     /// Raum der Sitzung, wenn das Paket wirklich von ihr kommt
     fn raum_von(&self, z: &Zustand, von: SocketAddr, sitzung: u64) -> Option<[u8; 32]> {
         let raum = z.sitzungen.get(&sitzung).copied()?;
@@ -135,10 +148,16 @@ impl Server {
 
     /// Aufnahme starten oder stoppen (gilt für den ganzen Raum)
     fn aufnahme(&self, buf: &[u8], von: SocketAddr, sitzung: u64, antwort: &mut Vec<u8>) {
-        let Some((an, kennung, name, klang)) = aufnahme_wunsch_lesen(buf) else { return };
+        let Some((an, _, name, klang)) = aufnahme_wunsch_lesen(buf) else { return };
         let jetzt = self.uhr();
         let mut z = self.zustand.lock().unwrap();
         let Some(raum) = self.raum_von(&z, von, sitzung) else { return };
+        // Aufnahmen landen immer im Ablage-Ordner des Raums (nicht in einem beliebigen)
+        let Some(kennung) = Self::ordner_von(&z, &raum, sitzung) else { return };
+        if an && aufnahme::platz_voll() {
+            println!("Raum {}: Aufnahme abgelehnt (Speicher voll)", kurz(&raum));
+            return;
+        }
         let laeuft = z.aufnahmen.get(&raum).is_some_and(|a| a.an);
         if an && !laeuft {
             let name: String = name.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_').take(40).collect();
@@ -167,6 +186,9 @@ impl Server {
         let jetzt = self.uhr();
         let mut z = self.zustand.lock().unwrap();
         let Some(raum) = self.raum_von(&z, von, sitzung) else { return };
+        if an && Self::ordner_von(&z, &raum, sitzung) != Some(kennung) {
+            return;
+        }
         let (alt, alt_ab, alt_t) = z.spuren.get(&raum).cloned().unwrap_or_else(|| (Spur::default(), 0, Instant::now()));
         // derselbe Wunsch noch einmal (Wiederholung bis zur Bestätigung): nichts ändern.
         // Später derselbe Wunsch = neu starten (z. B. Spur noch einmal von vorn).
@@ -195,7 +217,9 @@ impl Server {
         let raum = {
             let z = self.zustand.lock().unwrap();
             let Some(raum) = self.raum_von(&z, von, sitzung) else { return };
-            if !z.aufnahmen.get(&raum).is_some_and(|a| a.an) {
+            let Some(a) = z.aufnahmen.get(&raum).filter(|a| a.an) else { return };
+            // Zeitstempel nur kurz vor Beginn bis kurz nach „jetzt“ (sonst Gigabytes an Stille)
+            if t.zeit_us + 2_000_000 < a.start_us || t.zeit_us > self.uhr() + 2_000_000 {
                 return;
             }
             raum
@@ -278,8 +302,15 @@ impl Server {
                 z.sitzungen.remove(&sitzung);
             }
         }
-        if !z.raeume.contains_key(&h.raum) && z.raeume.len() >= MAX_RAEUME {
-            return;
+        if !z.raeume.contains_key(&h.raum) {
+            if z.raeume.len() >= MAX_RAEUME {
+                return;
+            }
+            let ip = von.ip();
+            let belegt = z.raeume.values().filter(|m| m.iter().any(|m| m.adresse.ip() == ip && m.sitzung != sitzung)).count();
+            if belegt >= MAX_RAEUME_JE_IP {
+                return;
+            }
         }
         let max = self.max;
         let raum = z.raeume.entry(h.raum).or_default();
@@ -287,6 +318,11 @@ impl Server {
         let status;
         let mut neu = false;
         if let Some(m) = raum.iter_mut().find(|m| m.sitzung == sitzung) {
+            // Umzug auf eine andere Adresse (NAT, WLAN-Wechsel) nur mit dem Geheimnis
+            if m.adresse != von && h.geheim != m.geheim {
+                return;
+            }
+            m.ordner = h.ordner;
             m.adresse = von;
             m.sock = idx;
             m.name = h.name.clone();
@@ -298,6 +334,8 @@ impl Server {
         } else {
             raum.push(Mitglied {
                 sitzung,
+                geheim: self.geheim.hash_one((sitzung, von, Instant::now(), "geheim")) | 1,
+                ordner: h.ordner,
                 adresse: von,
                 sock: idx,
                 name: h.name.clone(),
@@ -328,13 +366,17 @@ impl Server {
         let aufnahme = z.aufnahmen.get(&h.raum).cloned().unwrap_or_default();
         let spur = z.spuren.get(&h.raum).map(|s| s.0.clone()).unwrap_or_default();
         let chat = z.chat_seq(&h.raum);
+        let geheim = z.raeume.get(&h.raum).and_then(|m| m.iter().find(|m| m.sitzung == sitzung)).map_or(0, |m| m.geheim);
         drop(z);
+        if status == STATUS_OK {
+            aufnahme::ordner_melden(h.ordner, von.ip());
+        }
         if neu {
             println!("Raum {}: „{}“ beigetreten von {} (Port {}), jetzt {}", kurz(&h.raum), h.name, von, self.socks[idx].local_addr().map(|a| a.port()).unwrap_or(0), anzahl);
         } else if status == STATUS_VOLL {
             println!("Raum {}: „{}“ abgewiesen (Raum voll)", kurz(&h.raum), h.name);
         }
-        Stand { status, du: von, andere, zeit_app: h.zeit, zeit_server: self.uhr(), metronom, aufnahme, spur, chat: Some(chat) }.schreiben(antwort);
+        Stand { status, du: von, andere, zeit_app: h.zeit, zeit_server: self.uhr(), metronom, aufnahme, spur, chat: Some(chat), geheim }.schreiben(antwort);
         self.senden(idx, antwort, von);
     }
 
@@ -439,13 +481,30 @@ impl Server {
         let sock = self.socks[idx].clone();
         let mut buf = [0u8; 2048];
         let mut antwort = Vec::with_capacity(512);
+        // Pakete je IP in der laufenden Sekunde (Fluten früh verwerfen)
+        let mut zaehler: HashMap<std::net::IpAddr, u32> = HashMap::new();
+        let mut sekunde = Instant::now();
         loop {
             let (n, von) = match sock.recv_from(&mut buf) {
                 Ok(x) => x,
                 Err(_) => continue,
             };
+            if sekunde.elapsed() >= Duration::from_secs(1) {
+                zaehler.clear();
+                sekunde = Instant::now();
+            }
+            let anzahl = zaehler.entry(von.ip()).or_insert(0);
+            *anzahl += 1;
+            if *anzahl > MAX_PAKETE_JE_IP {
+                continue;
+            }
             let paket = &buf[..n];
-            let Some((typ, sitzung)) = kopf_lesen(paket) else { continue };
+            let Some((typ, sitzung)) = kopf_lesen(paket) else {
+                if veraltet_v1(paket, &von, &mut antwort) {
+                    self.senden(idx, &antwort, von);
+                }
+                continue;
+            };
             match typ {
                 T_HALLO => self.hallo(idx, paket, von, sitzung, &mut antwort),
                 T_TSCHUESS => self.tschuess(von, sitzung),

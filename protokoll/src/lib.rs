@@ -17,7 +17,8 @@ pub mod klang;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 pub const KENNUNG: [u8; 2] = *b"KB";
-pub const VERSION: u8 = 1;
+/// 2 (1.8.0): Raum hängt vom Passwort ab, Sitzungsgeheimnis, Ablage über Zugangsschlüssel
+pub const VERSION: u8 = 2;
 pub const KOPF: usize = 12;
 /// Kopf + Zähler = zusätzliche Daten (AAD) der Verschlüsselung
 pub const KOPF_VERSCHLUESSELT: usize = 16;
@@ -179,6 +180,11 @@ pub struct Hallo {
     pub lokal: Vec<SocketAddr>,
     /// Uhr der App in µs (für den Uhrabgleich, kommt im Stand zurück)
     pub zeit: u64,
+    /// Geheimnis, das der Server beim Beitritt vergeben hat (0 = noch keins). Ohne es darf
+    /// niemand die Sitzung auf eine andere Adresse umziehen.
+    pub geheim: u64,
+    /// Ablage-Ordner des Raums (Hash des Zugangsschlüssels) – Aufnahmen und Spuren
+    pub ordner: [u8; 32],
 }
 
 impl Hallo {
@@ -192,6 +198,8 @@ impl Hallo {
             adresse_schreiben(buf, a);
         }
         buf.extend_from_slice(&self.zeit.to_le_bytes());
+        buf.extend_from_slice(&self.geheim.to_le_bytes());
+        buf.extend_from_slice(&self.ordner);
     }
     pub fn lesen(buf: &[u8]) -> Option<Hallo> {
         let mut l = Leser::neu(buf, KOPF);
@@ -203,8 +211,10 @@ impl Hallo {
         for _ in 0..n {
             lokal.push(l.adresse()?);
         }
-        let zeit = l.u64().unwrap_or(0);
-        Some(Hallo { raum, keks, name, lokal, zeit })
+        let zeit = l.u64()?;
+        let geheim = l.u64()?;
+        let ordner: [u8; 32] = l.bytes(32)?.try_into().ok()?;
+        Some(Hallo { raum, keks, name, lokal, zeit, geheim, ordner })
     }
 }
 
@@ -378,6 +388,8 @@ pub struct Stand {
     pub spur: Spur,
     /// letzte Chat-Folgenummer des Raums (None = Server kennt keinen Chat)
     pub chat: Option<u32>,
+    /// Sitzungsgeheimnis dieses Empfängers (kommt in jedem Hallo zurück)
+    pub geheim: u64,
 }
 
 impl Stand {
@@ -401,6 +413,7 @@ impl Stand {
         self.aufnahme.schreiben(buf);
         self.spur.schreiben(buf);
         buf.extend_from_slice(&self.chat.unwrap_or(0).to_le_bytes());
+        buf.extend_from_slice(&self.geheim.to_le_bytes());
     }
     pub fn lesen(buf: &[u8]) -> Option<Stand> {
         let mut l = Leser::neu(buf, KOPF);
@@ -426,7 +439,8 @@ impl Stand {
         let aufnahme = Aufnahme::lesen(&mut l).unwrap_or_default();
         let spur = Spur::lesen(&mut l).unwrap_or_default();
         let chat = l.u32();
-        Some(Stand { status, du, andere, zeit_app, zeit_server, metronom, aufnahme, spur, chat })
+        let geheim = l.u64().unwrap_or(0);
+        Some(Stand { status, du, andere, zeit_app, zeit_server, metronom, aufnahme, spur, chat, geheim })
     }
 }
 
@@ -529,6 +543,34 @@ pub fn chat_inhalt_lesen(buf: &[u8]) -> Option<(u64, String, String)> {
     Some((zeit, name, String::from_utf8_lossy(l.bytes(n)?).into_owned()))
 }
 
+/// Antwort an Apps mit Protokoll 1: ein Stand im alten Format mit „veraltet“ – die alte App zeigt
+/// dann „Diese Version ist zu alt“. Nur auf Anfragen ab 60 Bytes (keine Verstärkung).
+pub fn veraltet_v1(anfrage: &[u8], du: &SocketAddr, buf: &mut Vec<u8>) -> bool {
+    if anfrage.len() < 60 || anfrage[0..2] != KENNUNG || anfrage[2] != 1 || anfrage[3] != T_HALLO {
+        return false;
+    }
+    buf.clear();
+    buf.extend_from_slice(&KENNUNG);
+    buf.push(1);
+    buf.push(T_STAND);
+    buf.extend_from_slice(&0u64.to_le_bytes());
+    buf.push(STATUS_VERALTET);
+    adresse_schreiben(buf, du);
+    buf.push(0);
+    true
+}
+
+/// Ablage-Ordner auf dem Server zu einem Zugangsschlüssel. Der Ordner steht in UDP-Paketen und im
+/// Stand; Liste, Download, Löschen und Hochladen verlangen den Schlüssel selbst (nur wer Raum und
+/// Passwort kennt, kann ihn berechnen).
+pub fn ablage_ordner(zugang: &[u8; 32]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(b"Jamcenter-Ordner|");
+    h.update(zugang);
+    h.finalize().into()
+}
+
 pub fn pruefung_schreiben(buf: &mut Vec<u8>, keks: u64) {
     kopf_schreiben(buf, T_PRUEFUNG, 0);
     buf.extend_from_slice(&keks.to_le_bytes());
@@ -550,6 +592,8 @@ mod tests {
             name: "Musikraum Ä".into(),
             lokal: vec!["192.168.1.5:5000".parse().unwrap()],
             zeit: 123,
+            geheim: 77,
+            ordner: [9; 32],
         };
         let mut b = Vec::new();
         h.schreiben(&mut b, 42);
@@ -558,6 +602,7 @@ mod tests {
         assert_eq!(h2.name, h.name);
         assert_eq!(h2.lokal, h.lokal);
         assert_eq!(h2.keks, 99);
+        assert_eq!((h2.geheim, h2.ordner), (77, [9; 32]));
 
         let s = Stand {
             status: STATUS_OK,
@@ -574,6 +619,7 @@ mod tests {
             aufnahme: Aufnahme { an: true, start_us: 5, name: "2026_12_01_1538".into() },
             spur: Spur { an: true, kennung: [3; 32], datei: "Schlagzeug_96bpm.mp3".into(), start_us: 77, stand: 4 },
             chat: Some(17),
+            geheim: 4242,
         };
         s.schreiben(&mut b);
         let s2 = Stand::lesen(&b).unwrap();
@@ -583,6 +629,15 @@ mod tests {
         assert_eq!(s2.aufnahme, s.aufnahme);
         assert_eq!(s2.spur, s.spur);
         assert_eq!(s2.chat, Some(17));
+        assert_eq!(s2.geheim, 4242);
+        // alte App (Protokoll 1) bekommt „veraltet“
+        let mut alt = b.clone();
+        h.schreiben(&mut alt, 1);
+        alt[2] = 1;
+        let mut aw = Vec::new();
+        assert!(veraltet_v1(&alt, &"1.2.3.4:5".parse().unwrap(), &mut aw));
+        assert!(aw.len() < alt.len());
+        assert_eq!((aw[2], aw[3], aw[12]), (1, T_STAND, STATUS_VERALTET));
         assert_eq!((s2.zeit_app, s2.zeit_server), (123, 456));
         assert_eq!(Hallo::lesen(&{ let mut b = Vec::new(); h.schreiben(&mut b, 1); b }).unwrap().zeit, 123);
     }
@@ -610,9 +665,9 @@ mod tests {
         assert_eq!(chat_daten_schreiben(&mut b, &refs), 5);
         assert_eq!(chat_daten_lesen(&b).unwrap().len(), 5);
         // alter Stand ohne Chat-Feld
-        let s = Stand { status: 0, du: "1.2.3.4:5".parse().unwrap(), andere: vec![], zeit_app: 0, zeit_server: 0, metronom: Metronom::default(), aufnahme: Aufnahme::default(), spur: Spur::default(), chat: None };
+        let s = Stand { status: 0, du: "1.2.3.4:5".parse().unwrap(), andere: vec![], zeit_app: 0, zeit_server: 0, metronom: Metronom::default(), aufnahme: Aufnahme::default(), spur: Spur::default(), chat: None, geheim: 0 };
         s.schreiben(&mut b);
-        b.truncate(b.len() - 4);
+        b.truncate(b.len() - 12);
         assert_eq!(Stand::lesen(&b).unwrap().chat, None);
     }
 }

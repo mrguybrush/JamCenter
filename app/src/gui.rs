@@ -2745,7 +2745,8 @@ impl App {
             name.push_str(&format!("_{}bpm", g.metronom.bpm.get().round() as i32));
         }
         let klang = mit_metronom.then(|| g.regler.metronom_klang.load(Relaxed) as u8);
-        *g.aufnahme_wunsch.lock().unwrap() = Some((an, kennung, name, klang));
+        // nur den Ordner (Hash) per UDP, nie den Zugangsschlüssel
+        *g.aufnahme_wunsch.lock().unwrap() = Some((an, protokoll::ablage_ordner(&kennung), name, klang));
     }
 
     /// Aufnahme-Knopf: rot mit laufender Zeit während der Aufnahme; nach dem Stoppen die Liste zeigen
@@ -3022,9 +3023,11 @@ impl App {
         let g = self.geteilt.clone();
         let an = self.sitzung.is_some() && g.spur_an.load(Relaxed);
         if an {
-            let (datei, kennung) = g.spur_datei.lock().unwrap().clone();
-            let schluessel = gemeinsam::spur_schluessel(&kennung, &datei);
-            if schluessel != self.spur_schluessel {
+            let (datei, ordner) = g.spur_datei.lock().unwrap().clone();
+            let schluessel = gemeinsam::spur_schluessel(&ordner, &datei);
+            // laden mit dem eigenen Zugangsschlüssel – nur wenn die Spur wirklich aus der Ablage dieses Raums stammt
+            let kennung = crate::netz::aufnahme_kennung(&self.einst.raum, &self.einst.passwort);
+            if schluessel != self.spur_schluessel && protokoll::ablage_ordner(&kennung) == ordner && aufnahmen::name_sicher(&datei) {
                 self.spur_schluessel = schluessel.clone();
                 self.spur_meldung = "Spur wird geladen …".into();
                 // alte Datei nicht zur neuen Startzeit weiterspielen
@@ -3105,10 +3108,10 @@ impl App {
         let server = uhr_us() as f64 + g.uhr_versatz.load(Relaxed) as f64;
         let pos = (server - g.spur_start.load(Relaxed) as f64) / 1e6;
         if an && datei == e.datei && pos <= self.spur_dauer + 0.5 {
-            *g.spur_wunsch.lock().unwrap() = Some((false, kennung, e.datei, 0));
+            *g.spur_wunsch.lock().unwrap() = Some((false, protokoll::ablage_ordner(&kennung), e.datei, 0));
         } else {
             self.anhoeren_stoppen();
-            *g.spur_wunsch.lock().unwrap() = Some((true, kennung, e.datei, 0));
+            *g.spur_wunsch.lock().unwrap() = Some((true, protokoll::ablage_ordner(&kennung), e.datei, 0));
         }
     }
 

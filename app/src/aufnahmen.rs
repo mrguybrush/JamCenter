@@ -61,7 +61,7 @@ fn anfrage(host: &str, zeile: &str) -> Result<(BufReader<TcpStream>, String), St
 }
 
 pub fn liste(host: &str, kennung: &[u8; 32]) -> Result<Vec<Eintrag>, String> {
-    let (mut r, _) = anfrage(host, &format!("JAMCENTER 1 LISTE {}\n", hex(kennung)))?;
+    let (mut r, _) = anfrage(host, &format!("JAMCENTER 2 LISTE {}\n", hex(kennung)))?;
     let mut text = String::new();
     r.read_to_string(&mut text).map_err(|e| e.to_string())?;
     Ok(text
@@ -69,6 +69,10 @@ pub fn liste(host: &str, kennung: &[u8; 32]) -> Result<Vec<Eintrag>, String> {
         .filter_map(|z| {
             let mut t = z.split('\t');
             let datei = t.next()?.to_string();
+            // Namen vom Server nie ungeprüft als Pfad benutzen (..\, Laufwerk, …)
+            if !name_sicher(&datei) {
+                return None;
+            }
             let groesse = t.next()?.parse().unwrap_or(0);
             let fertig = t.next()? == "fertig";
             Some(Eintrag { datei, groesse, fertig })
@@ -76,8 +80,16 @@ pub fn liste(host: &str, kennung: &[u8; 32]) -> Result<Vec<Eintrag>, String> {
         .collect())
 }
 
+/// Dateiname aus der Server-Liste: nur Buchstaben, Ziffern, _ - . und kein Punkt vorn
+pub fn name_sicher(d: &str) -> bool {
+    !d.is_empty() && d.len() < 80 && !d.starts_with('.') && !d.contains("..") && d.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.')
+}
+
 pub fn holen(host: &str, kennung: &[u8; 32], datei: &str, ziel: &Path) -> Result<(), String> {
-    let (mut r, kopf) = anfrage(host, &format!("JAMCENTER 1 HOLE {} {datei}\n", hex(kennung)))?;
+    if !name_sicher(datei) {
+        return Err("Ungültiger Dateiname".into());
+    }
+    let (mut r, kopf) = anfrage(host, &format!("JAMCENTER 2 HOLE {} {datei}\n", hex(kennung)))?;
     let laenge: u64 = kopf.split_whitespace().nth(1).and_then(|x| x.parse().ok()).ok_or("Antwort ohne Länge")?;
     let teil = ziel.with_extension("teil");
     let mut f = std::fs::File::create(&teil).map_err(|e| format!("{}: {e}", teil.display()))?;
@@ -95,7 +107,7 @@ pub fn holen(host: &str, kennung: &[u8; 32], datei: &str, ziel: &Path) -> Result
 pub fn hochladen(host: &str, kennung: &[u8; 32], datei: &str, daten: &[u8]) -> Result<(), String> {
     let mut v = verbinden(host)?;
     let _ = v.set_write_timeout(Some(Duration::from_secs(120)));
-    v.write_all(format!("JAMCENTER 1 HOCH {} {datei} {}\n", hex(kennung), daten.len()).as_bytes()).map_err(|e| e.to_string())?;
+    v.write_all(format!("JAMCENTER 2 HOCH {} {datei} {}\n", hex(kennung), daten.len()).as_bytes()).map_err(|e| e.to_string())?;
     v.write_all(daten).map_err(|e| format!("Übertragung: {e}"))?;
     let mut r = BufReader::new(v);
     let mut kopf = String::new();
@@ -126,7 +138,7 @@ pub fn groesse_text(b: u64) -> String {
 
 /// Datei als Datenstrom öffnen (zum Anhören ohne Speichern)
 pub fn strom(host: &str, kennung: &[u8; 32], datei: &str) -> Result<std::io::Take<BufReader<TcpStream>>, String> {
-    let (r, kopf) = anfrage(host, &format!("JAMCENTER 1 HOLE {} {datei}\n", hex(kennung)))?;
+    let (r, kopf) = anfrage(host, &format!("JAMCENTER 2 HOLE {} {datei}\n", hex(kennung)))?;
     let laenge: u64 = kopf.split_whitespace().nth(1).and_then(|x| x.parse().ok()).ok_or("Antwort ohne Länge")?;
     Ok(r.take(laenge))
 }
@@ -146,7 +158,7 @@ pub fn zeit_text(s: f64) -> String {
 }
 
 pub fn loeschen(host: &str, kennung: &[u8; 32], datei: &str) -> Result<(), String> {
-    anfrage(host, &format!("JAMCENTER 1 LOESCHEN {} {datei}\n", hex(kennung))).map(|_| ())
+    anfrage(host, &format!("JAMCENTER 2 LOESCHEN {} {datei}\n", hex(kennung))).map(|_| ())
 }
 
 /// „2026_12_01_1538_120bpm_2.mp3“ -> „01.12.2026, 15:38 Uhr · 120 BPM (2)“
@@ -178,5 +190,9 @@ mod tests {
         assert_eq!(anzeige_name("2026_12_01_1538_120bpm.mp3"), "01.12.2026, 15:38 Uhr · 120 BPM");
         assert_eq!(host("server.de:3478"), "server.de");
         assert_eq!(host(""), protokoll::STANDARD_SERVER);
+        assert!(name_sicher("2026_12_01_1538_120bpm.mp3"));
+        for boese in ["..\\..\\AppData\\x.exe", "../x.mp3", "C:x.mp3", ".versteckt.mp3", "a/b.mp3", ""] {
+            assert!(!name_sicher(boese), "{boese}");
+        }
     }
 }

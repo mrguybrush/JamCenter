@@ -2,6 +2,8 @@
 Description=Jamcenter-Relay (Live-Musik zwischen zwei Raeumen)
 After=network-online.target
 Wants=network-online.target
+# nach Abstürzen immer wieder starten (keine Startgrenze)
+StartLimitIntervalSec=0
 
 [Service]
 ExecStart=/usr/local/bin/jamcenter-relay --ports 3478,443,47800
@@ -26,6 +28,23 @@ ProtectKernelModules=yes
 ProtectControlGroups=yes
 RestrictAddressFamilies=AF_INET AF_INET6
 MemoryMax=256M
+# weitere Abschottung (Sicherheitsprüfung 2026-11-29)
+TasksMax=64
+UMask=0077
+ProtectProc=invisible
+ProcSubset=pid
+ProtectKernelLogs=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @mount @debug @cpu-emulation @obsolete
+# Dienste auf dem Server selbst (Datenbank, Redis …) sind für den Relay tabu
+IPAddressDeny=localhost
 
 [Install]
 WantedBy=multi-user.target

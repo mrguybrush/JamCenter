@@ -5,9 +5,17 @@ by .audiosport
 
 Wozu der Server da ist
 Der Server ist nur Treffpunkt und Uhr: Er bringt zwei Räume zusammen, führt den Metronom-Takt
-und leitet den Ton weiter, falls keine direkte Verbindung möglich ist. Er sieht nur den
-Raumnamen als Prüfsumme – der Ton ist Ende-zu-Ende verschlüsselt. Er braucht kaum Leistung
-(ein kleiner VPS reicht, ca. 2 MB Arbeitsspeicher je Raum).
+und leitet den Ton weiter, falls keine direkte Verbindung möglich ist. Er sieht Raumname und
+Passwort nur als Prüfsumme – Ton und Chat sind Ende-zu-Ende verschlüsselt. Nur während einer
+Aufnahme bekommt er den Ton zum Mischen. Er braucht kaum Leistung (ein kleiner VPS reicht,
+ca. 2 MB Arbeitsspeicher je Raum). Aufnahmen und Spuren: höchstens 2 GB je Raum, 20 GB insgesamt.
+
+Sicherheit
+- Langen Raumnamen und ein langes Passwort wählen: beides zusammen ist der Zugang zum Raum.
+- Wer nur wenige feste Standorte hat, gibt die Ports in der Firewall nur für deren IP-Adressen frei.
+- Werden Aufnahmen und Spuren nicht gebraucht, TCP 47800 in der Firewall geschlossen lassen.
+- Linux mit dem Dienst unten ist abgeschottet (eigener Benutzer, kein Zugriff auf /home, keine
+  Verbindungen zu Diensten auf dem Server selbst). Den Windows-Server nur zum Ausprobieren nutzen.
 
 Voraussetzungen
 - ein Rechner mit fester öffentlicher Adresse (Mietserver/VPS oder ein eigener PC mit Portfreigabe)
@@ -37,6 +45,7 @@ Unten auf „Dateien speichern …“ klicken und einen Ordner wählen. Gespeich
   47800 eingehend erlauben.
 
 2b. Windows
+  Nur zum Ausprobieren: der Windows-Server läuft ohne die Abschottung des Linux-Dienstes.
   jamcenter-relay.exe auf dem Server-PC starten (Fenster offen lassen; für Dauerbetrieb über die
   Aufgabenplanung „Beim Start“ ausführen). Firewall-Regel (Eingabeaufforderung als Administrator):
     netsh advfirewall firewall add rule name=Jamcenter dir=in action=allow protocol=UDP localport=3478,443,47800
@@ -49,12 +58,14 @@ Andere Ports
 
 3. In Jamcenter eintragen
   Im Feld „Server“ den Namen oder die IP-Adresse des Servers eintragen (beide Räume denselben).
-  Leer lassen = voreingestellter Jamcenter-Server.
+  Beide Seiten brauchen dieselbe Jamcenter-Version (ab 1.8.0 Protokoll 2).
 
 Fehlersuche
 - „Server nicht erreichbar“: Ports in Server-Firewall, Anbieter-Firewall und Firewall vor Ort prüfen
   (ausgehend UDP zu diesen Ports muss erlaubt sein).
 - „Raum ist schon belegt“: Ein Raum fasst zwei Teilnehmer – anderen Raumnamen wählen.
+- Die Gegenstelle erscheint nicht: Raumname UND Passwort müssen auf beiden Seiten gleich sein
+  (mit anderem Passwort landet man in einem anderen Raum).
 - Port 443 belegt (z. B. Webserver mit HTTP/3): Der Server nutzt dann nur die übrigen Ports.
 "#;
 

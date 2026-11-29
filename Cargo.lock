@@ -271,6 +271,9 @@ dependencies = [
 [[package]]
 name = "protokoll"
 version = "1.7.0"
+dependencies = [
+ "sha2",
+]
 
 [[package]]
 name = "quote"

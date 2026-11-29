@@ -64,9 +64,10 @@ pub fn starten(e: &Einstellungen, g: Arc<Geteilt>) -> Result<Sitzung, String> {
         krypto: krypto.clone(),
         geteilt: g.clone(),
         server: e.server.clone(),
-        raum: netz::raum_kennung(&e.raum),
+        raum: netz::raum_kennung(&e.raum, &e.passwort),
         raum_name: e.raum.trim().to_string(),
         name: e.name.trim().to_string(),
+        ordner: netz::ablage_ordner(&e.raum, &e.passwort),
     };
     let gn = g.clone();
     threads.push(

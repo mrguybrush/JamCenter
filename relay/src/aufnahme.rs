@@ -13,7 +13,9 @@
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{IpAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::thread;
@@ -238,6 +240,10 @@ fn ton_einfuegen(sp: &mut Spur, start_us: u64, seq: u32, zeit_us: u64, daten: &[
         frames -= weg;
         soll = 0;
     }
+    // nie über die Höchstdauer hinaus (manipulierte Zeitstempel)
+    if soll > (MAX_SEKUNDEN * sp.rate as u64) as i64 {
+        return;
+    }
     let fortlaufend = sp.seq.is_some_and(|alt| seq == alt.wrapping_add(1));
     let diff = soll - sp.pos;
     let grenze = rate * 30 / 1000;
@@ -250,8 +256,13 @@ fn ton_einfuegen(sp: &mut Spur, start_us: u64, seq: u32, zeit_us: u64, daten: &[
         // anhängen
     } else if diff > grenze || (!fortlaufend && diff > klein) {
         // Lücke (Paketverlust oder Uhrabgleich): mit Stille auffüllen
-        let null = vec![0u8; (diff as usize) * 2 * k];
-        let _ = sp.datei.write_all(&null);
+        let null = [0u8; 8192];
+        let mut rest = diff as usize * 2 * k;
+        while rest > 0 {
+            let n = rest.min(null.len());
+            let _ = sp.datei.write_all(&null[..n]);
+            rest -= n;
+        }
         sp.pos += diff;
         sp.stat[3] += 1;
     } else if diff < -grenze {
@@ -372,6 +383,9 @@ fn wav_lesen(pfad: &Path) -> Option<(u32, u8, u64, i64)> {
         let laenge = u32::from_le_bytes(c[4..8].try_into().ok()?) as u64;
         pos += 8;
         if &c[0..4] == b"fmt " {
+            if laenge < 16 {
+                return None;
+            }
             let mut d = vec![0u8; laenge.min(64) as usize];
             f.read_exact(&mut d).ok()?;
             let art = u16::from_le_bytes([d[0], d[1]]);
@@ -617,6 +631,66 @@ fn alte_loeschen() {
 
 // ---------------------------------------------------------------- Liste und Download (TCP)
 
+/// Ablage-Ordner, die gerade ein Raummitglied meldet (Ordner -> IP-Adressen, zuletzt gesehen).
+/// Hochladen nur in einen solchen Ordner und nur von dieser Adresse aus.
+fn aktive() -> &'static Mutex<HashMap<[u8; 32], Vec<(IpAddr, Instant)>>> {
+    static A: OnceLock<Mutex<HashMap<[u8; 32], Vec<(IpAddr, Instant)>>>> = OnceLock::new();
+    A.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub fn ordner_melden(ordner: [u8; 32], ip: IpAddr) {
+    let mut a = aktive().lock().unwrap();
+    let jetzt = Instant::now();
+    if a.len() > 2000 {
+        a.retain(|_, v| v.iter().any(|e| jetzt.duration_since(e.1) < Duration::from_secs(60)));
+    }
+    let v = a.entry(ordner).or_default();
+    v.retain(|e| e.0 != ip && jetzt.duration_since(e.1) < Duration::from_secs(60));
+    v.push((ip, jetzt));
+}
+
+fn ordner_aktiv(ordner: &[u8; 32], ip: IpAddr) -> bool {
+    aktive().lock().unwrap().get(ordner).is_some_and(|v| v.iter().any(|e| e.0 == ip && e.1.elapsed() < Duration::from_secs(30)))
+}
+
+/// höchstens so viel je Ablage-Ordner (Hochladen) und insgesamt (Aufnahmen und Hochladen)
+const MAX_ORDNER: u64 = 2_000_000_000;
+const MAX_GESAMT: u64 = 20_000_000_000;
+/// gleichzeitige TCP-Verbindungen
+const MAX_VERBINDUNGEN: usize = 16;
+static VERBINDUNGEN: AtomicUsize = AtomicUsize::new(0);
+
+fn ordner_groesse(p: &Path) -> u64 {
+    fs::read_dir(p).map(|d| d.flatten().filter_map(|e| e.metadata().ok()).filter(|m| m.is_file()).map(|m| m.len()).sum()).unwrap_or(0)
+}
+
+fn gesamt_groesse() -> u64 {
+    fs::read_dir(basis()).map(|d| d.flatten().map(|e| ordner_groesse(&e.path())).sum()).unwrap_or(0)
+}
+
+/// Speicher (fast) voll: keine neuen Aufnahmen
+pub fn platz_voll() -> bool {
+    gesamt_groesse() > MAX_GESAMT
+}
+
+/// Zugangsschlüssel (hex) -> Ablage-Ordner. Alte Ordner (früher hieß der Ordner wie der Schlüssel)
+/// werden dabei umbenannt.
+fn ordner_zu(k: &str) -> Option<PathBuf> {
+    if !kennung_ok(k) {
+        return None;
+    }
+    let mut zugang = [0u8; 32];
+    for (i, b) in zugang.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&k[2 * i..2 * i + 2], 16).ok()?;
+    }
+    let ziel = basis().join(hex(&protokoll::ablage_ordner(&zugang)));
+    let alt = basis().join(k.to_ascii_lowercase());
+    if alt.is_dir() && !ziel.exists() {
+        let _ = fs::rename(&alt, &ziel);
+    }
+    Some(ziel)
+}
+
 fn kennung_ok(k: &str) -> bool {
     k.len() == 64 && k.bytes().all(|b| b.is_ascii_hexdigit())
 }
@@ -636,9 +710,17 @@ fn tcp_dienst() {
     };
     println!("Aufnahmen-Download auf TCP {}", protokoll::AUFNAHME_TCP_PORT);
     for v in lauscher.incoming().flatten() {
-        let _ = thread::Builder::new().name("aufnahme-holen".into()).spawn(move || {
+        if VERBINDUNGEN.fetch_add(1, Ordering::SeqCst) >= MAX_VERBINDUNGEN {
+            VERBINDUNGEN.fetch_sub(1, Ordering::SeqCst);
+            continue;
+        }
+        let r = thread::Builder::new().name("aufnahme-holen".into()).spawn(move || {
             let _ = anfrage(v);
+            VERBINDUNGEN.fetch_sub(1, Ordering::SeqCst);
         });
+        if r.is_err() {
+            VERBINDUNGEN.fetch_sub(1, Ordering::SeqCst);
+        }
     }
 }
 
@@ -658,18 +740,22 @@ fn zeile_lesen(v: &mut TcpStream) -> std::io::Result<String> {
     Ok(String::from_utf8_lossy(&z).into_owned())
 }
 
-/// Zeilen: „LISTE <kennung>“, „HOLE <kennung> <datei>“, „LOESCHEN <kennung> <datei>“,
-/// „HOCH <kennung> <datei> <länge>“ + Daten (Spur hochladen)
+/// Zeilen: „JAMCENTER 2 LISTE <zugang>“, „… HOLE <zugang> <datei>“, „… LOESCHEN <zugang> <datei>“,
+/// „… HOCH <zugang> <datei> <länge>“ + Daten (Spur hochladen). <zugang> = Zugangsschlüssel (hex),
+/// der Ordner auf der Platte ist sein Hash.
 fn anfrage(mut v: TcpStream) -> std::io::Result<()> {
     v.set_read_timeout(Some(Duration::from_secs(20)))?;
     v.set_write_timeout(Some(Duration::from_secs(60)))?;
+    let ip = v.peer_addr()?.ip();
     let zeile = zeile_lesen(&mut v)?;
     let teile: Vec<&str> = zeile.split_whitespace().collect();
     let antwort = |v: &mut TcpStream, t: &str| v.write_all(t.as_bytes());
+    let ordner = teile.get(3).and_then(|k| ordner_zu(k));
     match teile.as_slice() {
-        ["JAMCENTER", "1", "LISTE", k] if kennung_ok(k) => {
+        ["JAMCENTER", "1", ..] => antwort(&mut v, "FEHLER Bitte die neue Jamcenter-Version holen\n"),
+        ["JAMCENTER", "2", "LISTE", _] if ordner.is_some() => {
             let mut zeilen = Vec::new();
-            if let Ok(d) = fs::read_dir(basis().join(k)) {
+            if let Ok(d) = fs::read_dir(ordner.as_ref().unwrap()) {
                 for e in d.flatten() {
                     let n = e.file_name().to_string_lossy().into_owned();
                     let groesse = e.metadata().map(|m| m.len()).unwrap_or(0);
@@ -689,8 +775,8 @@ fn anfrage(mut v: TcpStream) -> std::io::Result<()> {
             }
             antwort(&mut v, &t)
         }
-        ["JAMCENTER", "1", "HOLE", k, d] if kennung_ok(k) && datei_ok(d) => {
-            let pfad = basis().join(k).join(d);
+        ["JAMCENTER", "2", "HOLE", _, d] if ordner.is_some() && datei_ok(d) => {
+            let pfad = ordner.as_ref().unwrap().join(d);
             match File::open(&pfad) {
                 Ok(mut f) => {
                     let len = f.seek(SeekFrom::End(0))?;
@@ -702,16 +788,28 @@ fn anfrage(mut v: TcpStream) -> std::io::Result<()> {
                 Err(_) => antwort(&mut v, "FEHLER Datei nicht gefunden\n"),
             }
         }
-        ["JAMCENTER", "1", "LOESCHEN", k, d] if kennung_ok(k) && datei_ok(d) => match fs::remove_file(basis().join(k).join(d)) {
+        ["JAMCENTER", "2", "LOESCHEN", _, d] if ordner.is_some() && datei_ok(d) => match fs::remove_file(ordner.as_ref().unwrap().join(d)) {
             Ok(()) => antwort(&mut v, "OK\n"),
             Err(_) => antwort(&mut v, "FEHLER Datei nicht gefunden\n"),
         },
-        ["JAMCENTER", "1", "HOCH", k, d, n] if kennung_ok(k) && datei_ok(d) => {
+        ["JAMCENTER", "2", "HOCH", _, d, n] if ordner.is_some() && datei_ok(d) => {
             let Ok(laenge) = n.parse::<u64>() else { return antwort(&mut v, "FEHLER Länge fehlt\n") };
             if laenge > MAX_HOCHLADEN {
                 return antwort(&mut v, "FEHLER Datei zu groß (höchstens 300 MB)\n");
             }
-            let ordner = basis().join(k);
+            let ordner = ordner.unwrap();
+            // nur Mitglieder eines Raums mit diesem Ordner, von ihrer Adresse aus (kein anonymer Speicher)
+            let name = ordner.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let mut o = [0u8; 32];
+            for (i, b) in o.iter_mut().enumerate() {
+                *b = u8::from_str_radix(name.get(2 * i..2 * i + 2).unwrap_or("zz"), 16).unwrap_or(0);
+            }
+            if !ordner_aktiv(&o, ip) {
+                return antwort(&mut v, "FEHLER Erst mit dem Raum verbinden\n");
+            }
+            if ordner_groesse(&ordner) + laenge > MAX_ORDNER || gesamt_groesse() + laenge > MAX_GESAMT {
+                return antwort(&mut v, "FEHLER Speicher des Raums voll (höchstens 2 GB) – alte Dateien löschen\n");
+            }
             fs::create_dir_all(&ordner)?;
             let ziel = ordner.join(d);
             if ziel.exists() {
@@ -866,5 +964,25 @@ mod tests {
         assert!(!datei_ok("a.txt"));
         assert!(kennung_ok(&"a".repeat(64)));
         assert!(!kennung_ok("../.."));
+    }
+
+    /// Angriffe aus der Sicherheitsprüfung: zu kurzer fmt-Block, riesiger Zeitstempel
+    #[test]
+    fn boesartige_eingaben() {
+        let d = std::env::temp_dir().join("jc_boese_test");
+        let _ = fs::create_dir_all(&d);
+        let p = d.join("kurz.wav");
+        let mut w = Vec::new();
+        w.extend_from_slice(b"RIFF\x20\0\0\0WAVEfmt \x04\0\0\0\x01\0\x02\0data\0\0\0\0");
+        fs::write(&p, &w).unwrap();
+        assert!(wav_lesen(&p).is_none());
+        let mut s = spur(&d.join("b.roh"), 48_000);
+        ton_einfuegen(&mut s, 1_000_000, 1, 1_010_000, &paket(480, 1));
+        // 10 Jahre in der Zukunft: verworfen, keine Riesen-Datei
+        ton_einfuegen(&mut s, 1_000_000, 2, 1_000_000 + 315_360_000_000_000, &paket(480, 1));
+        s.datei.flush().unwrap();
+        assert!(fs::metadata(d.join("b.roh")).unwrap().len() < 10_000);
+        assert_eq!(protokoll::ablage_ordner(&[1; 32]), protokoll::ablage_ordner(&[1; 32]));
+        assert_ne!(protokoll::ablage_ordner(&[1; 32]), [1; 32]);
     }
 }
