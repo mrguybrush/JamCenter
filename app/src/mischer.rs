@@ -24,6 +24,11 @@ pub struct Biquad {
     z2: f32,
 }
 
+/// Güte eines Shelf-Filters aus dem gespeicherten Wert (0,8 -> 1/√2 = Steilheit S 1)
+pub fn shelf_q(q: f64) -> f64 {
+    (q.min(5.0) * std::f64::consts::FRAC_1_SQRT_2 / 0.8).max(0.05)
+}
+
 impl Biquad {
     fn durchlass(&mut self) {
         self.b0 = 1.0;
@@ -41,7 +46,9 @@ impl Biquad {
         self.a2 = (a2 / a0) as f32;
     }
 
-    /// Typ 0 = Lowshelf, 1 = Glocke (Peaking), 2 = Highshelf – wie Web Audio (Shelf ohne Q)
+    /// Typ 0 = Lowshelf, 1 = Glocke (Peaking), 2 = Highshelf. Beim Shelf ist `q` die Steilheit der
+    /// Flanke: gespeichert 0,8 = Q 0,707 (S = 1, genau wie Web Audio/früher), größer = schärfer mit
+    /// leichter Überhöhung an der Kante, kleiner = sanfter
     pub fn band(&mut self, typ: u8, f: f64, db: f64, q: f64, rate: f64) {
         if db.abs() < 0.01 {
             self.durchlass();
@@ -57,8 +64,7 @@ impl Biquad {
                 self.setzen(1.0 + alpha * a, -2.0 * c, 1.0 - alpha * a, 1.0 + alpha / a, -2.0 * c, 1.0 - alpha / a);
             }
             _ => {
-                // Web Audio: Shelf mit S = 1 -> alpha = sin(w)/2 · √2
-                let alpha = s / 2.0 * std::f64::consts::SQRT_2;
+                let alpha = s / (2.0 * shelf_q(q));
                 let k = 2.0 * a.sqrt() * alpha;
                 if typ == 2 {
                     self.setzen(
@@ -651,6 +657,19 @@ mod tests {
         for i in 1024..2048 {
             assert!((m.links[i] - x[i]).abs() < 0.02, "i {i}: {} vs {}", m.links[i], x[i]);
         }
+    }
+
+    #[test]
+    fn shelf_steilheit() {
+        // Vorgabe 0,8 = Web Audio (S = 1): wie früher
+        assert!((band_antwort_db(0, 200.0, -12.0, 0.8, 200.0) - (-6.0)).abs() < 0.3);
+        // steiler: eine Oktave über der Eckfrequenz weniger Absenkung übrig als flach
+        let steil = band_antwort_db(0, 200.0, -12.0, 3.0, 400.0);
+        let flach = band_antwort_db(0, 200.0, -12.0, 0.3, 400.0);
+        assert!(steil.abs() < flach.abs(), "steil {steil} flach {flach}");
+        // weit weg unverändert voll bzw. neutral
+        assert!((band_antwort_db(0, 200.0, -12.0, 3.0, 20.0) + 12.0).abs() < 0.5);
+        assert!(band_antwort_db(2, 5000.0, 6.0, 2.0, 200.0).abs() < 0.3);
     }
 
     #[test]

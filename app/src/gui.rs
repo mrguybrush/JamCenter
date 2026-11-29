@@ -833,6 +833,8 @@ impl FxP {
     fn text(self, v: f32) -> String {
         match self {
             FxP::Gain(_) => format!("{:+.1} dB", v).replace('.', ","),
+            // Shelf: tatsächliche Güte anzeigen (0,71 = Standardflanke)
+            FxP::Q(b) if EQ_VORGABE[b].0 != 1 => format!("Q {}", komma(crate::mischer::shelf_q(v as f64) as f32, 2)),
             FxP::Q(_) => format!("Q {}", komma(v, 2)),
             FxP::Schwelle | FxP::Knee => format!("{v:.0} dB"),
             FxP::Ratio => format!("{}:1", komma(v, 1)),
@@ -2543,7 +2545,7 @@ impl App {
         let mut regler = Vec::new();
         // Equalizer: Graph links, je Band ein Streifen
         let eq_an = self.schalter_in(fenster, "Equalizer", (24, 74, 150, 24), ID_E_EQ, false);
-        self.label_in(fenster, "Punkte ziehen = Frequenz und Pegel, Mausrad auf einem Punkt = Güte (Q)", (190, 78, 360, 18), C_TEXT2, fk);
+        self.label_in(fenster, "Punkte ziehen = Frequenz und Pegel, Mausrad auf einem Punkt = Güte (Q) bzw. Flanke beim Kuhschwanz", (190, 78, 360, 18), C_TEXT2, fk);
         let eq_graph = self.pr(24, 104, 520, 236);
         let mut freq = [HWND::default(); EQ_BAENDER];
         for b in 0..EQ_BAENDER {
@@ -2646,10 +2648,7 @@ impl App {
             let v = p.atom(fx).get();
             SendMessageW(h, TBM_SETPOS, WPARAM(1), LPARAM(p.zu_pos(v) as isize));
             texte.push((w, p.text(v)));
-            if let FxP::Q(b) = p {
-                // Kuhschwanz-Filter (Shelf) haben wie im Browser keine Güte
-                let _ = EnableWindow(h, EQ_VORGABE[b].0 == 1);
-            }
+            let _ = p;
         }
         for b in 0..EQ_BAENDER {
             texte.push((ef.freq[b], freq_text(fx.eq_freq[b].get())));
@@ -2906,10 +2905,9 @@ impl App {
                         b = i;
                     }
                 }
-                if EQ_VORGABE[b].0 != 1 {
-                    return Some(LRESULT(0));
-                }
-                let q = (fx.eq_q[b].get() * 1.15f32.powf(schritte)).clamp(0.2, 12.0);
+                // Glocke: Güte; Kuhschwanz (Shelf): Steilheit der Flanke
+                let max = if EQ_VORGABE[b].0 == 1 { 12.0 } else { 5.0 };
+                let q = (fx.eq_q[b].get() * 1.15f32.powf(schritte)).clamp(0.2, max);
                 fx.eq_q[b].set(q);
                 let mut texte = Vec::new();
                 if let Some(&(h, p, w)) = ef.regler.iter().find(|r| r.1 == FxP::Q(b)) {
