@@ -35,6 +35,14 @@ pub const T_AUFNAHME: u8 = 0x06;
 pub const T_AUFNAHME_TON: u8 = 0x07;
 /// App -> Server: Spur (Audiodatei auf dem Server) für den ganzen Raum starten/stoppen
 pub const T_SPUR: u8 = 0x08;
+/// App -> Server: Chat-Nachricht (Inhalt Ende-zu-Ende verschlüsselt, der Server speichert sie nur)
+pub const T_CHAT: u8 = 0x09;
+/// App -> Server: Chat-Nachrichten ab einer Folgenummer anfordern
+pub const T_CHAT_HOLEN: u8 = 0x0A;
+/// Server -> App: Chat-Nachrichten (neue an alle, sonst Antwort auf T_CHAT_HOLEN)
+pub const T_CHAT_DATEN: u8 = 0x0B;
+/// Kennung im Kopf des verschlüsselten Chat-Inhalts (wird nie als eigenes Paket verschickt)
+pub const T_CHAT_INHALT: u8 = 0x12;
 pub const T_AUDIO: u8 = 0x10;
 pub const T_PING: u8 = 0x11;
 
@@ -55,6 +63,11 @@ pub const STANDARD_SERVER: &str = match option_env!("JAMCENTER_SERVER") {
     Some(s) => s,
     None => "",
 };
+/// Chat: höchstens so viele Bytes Text je Nachricht und verschlüsselter Inhalt je Nachricht
+pub const CHAT_MAX_TEXT: usize = 900;
+pub const CHAT_MAX_INHALT: usize = 1100;
+/// so viele Nachrichten hält der Server je Raum
+pub const CHAT_VERLAUF: usize = 200;
 /// TCP-Port für Liste und Download der Aufnahmen
 pub const AUFNAHME_TCP_PORT: u16 = 47800;
 /// höchstens so viele Proben (je Kanal) in einem Aufnahme-Paket
@@ -363,6 +376,8 @@ pub struct Stand {
     pub metronom: Metronom,
     pub aufnahme: Aufnahme,
     pub spur: Spur,
+    /// letzte Chat-Folgenummer des Raums (None = Server kennt keinen Chat)
+    pub chat: Option<u32>,
 }
 
 impl Stand {
@@ -385,6 +400,7 @@ impl Stand {
         self.metronom.schreiben(buf);
         self.aufnahme.schreiben(buf);
         self.spur.schreiben(buf);
+        buf.extend_from_slice(&self.chat.unwrap_or(0).to_le_bytes());
     }
     pub fn lesen(buf: &[u8]) -> Option<Stand> {
         let mut l = Leser::neu(buf, KOPF);
@@ -409,8 +425,108 @@ impl Stand {
         let metronom = Metronom::lesen(&mut l).unwrap_or_default();
         let aufnahme = Aufnahme::lesen(&mut l).unwrap_or_default();
         let spur = Spur::lesen(&mut l).unwrap_or_default();
-        Some(Stand { status, du, andere, zeit_app, zeit_server, metronom, aufnahme, spur })
+        let chat = l.u32();
+        Some(Stand { status, du, andere, zeit_app, zeit_server, metronom, aufnahme, spur, chat })
     }
+}
+
+/// Eine Chat-Nachricht, wie der Server sie speichert
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChatEintrag {
+    /// Folgenummer im Raum (1, 2, 3 …)
+    pub seq: u32,
+    /// Sitzung des Absenders
+    pub sitzung: u64,
+    /// Kennung, die der Absender vergeben hat (doppelte Zustellung erkennen)
+    pub id: u32,
+    /// verschlüsselter Inhalt (Zeit, Name, Text)
+    pub inhalt: Vec<u8>,
+}
+
+pub fn chat_schreiben(buf: &mut Vec<u8>, sitzung: u64, id: u32, inhalt: &[u8]) {
+    kopf_schreiben(buf, T_CHAT, sitzung);
+    buf.extend_from_slice(&id.to_le_bytes());
+    buf.extend_from_slice(&(inhalt.len() as u16).to_le_bytes());
+    buf.extend_from_slice(inhalt);
+}
+
+pub fn chat_lesen(buf: &[u8]) -> Option<(u32, Vec<u8>)> {
+    let mut l = Leser::neu(buf, KOPF);
+    let id = l.u32()?;
+    let n = l.u16()? as usize;
+    if n > CHAT_MAX_INHALT {
+        return None;
+    }
+    Some((id, l.bytes(n)?.to_vec()))
+}
+
+pub fn chat_holen_schreiben(buf: &mut Vec<u8>, sitzung: u64, ab: u32) {
+    kopf_schreiben(buf, T_CHAT_HOLEN, sitzung);
+    buf.extend_from_slice(&ab.to_le_bytes());
+}
+
+pub fn chat_holen_lesen(buf: &[u8]) -> Option<u32> {
+    Leser::neu(buf, KOPF).u32()
+}
+
+/// Nachrichten in ein Paket schreiben, solange es unter MAX_PAKET bleibt (mindestens eine);
+/// liefert die Zahl der geschriebenen
+pub fn chat_daten_schreiben(buf: &mut Vec<u8>, eintraege: &[&ChatEintrag]) -> usize {
+    kopf_schreiben(buf, T_CHAT_DATEN, 0);
+    let zaehler = buf.len();
+    buf.push(0);
+    let mut n = 0;
+    for e in eintraege {
+        if n > 0 && buf.len() + 18 + e.inhalt.len() > MAX_PAKET {
+            break;
+        }
+        buf.extend_from_slice(&e.seq.to_le_bytes());
+        buf.extend_from_slice(&e.sitzung.to_le_bytes());
+        buf.extend_from_slice(&e.id.to_le_bytes());
+        buf.extend_from_slice(&(e.inhalt.len() as u16).to_le_bytes());
+        buf.extend_from_slice(&e.inhalt);
+        n += 1;
+        if n == 255 {
+            break;
+        }
+    }
+    buf[zaehler] = n as u8;
+    n
+}
+
+pub fn chat_daten_lesen(buf: &[u8]) -> Option<Vec<ChatEintrag>> {
+    let mut l = Leser::neu(buf, KOPF);
+    let n = l.u8()?;
+    let mut v = Vec::with_capacity(n as usize);
+    for _ in 0..n {
+        let seq = l.u32()?;
+        let sitzung = l.u64()?;
+        let id = l.u32()?;
+        let m = l.u16()? as usize;
+        v.push(ChatEintrag { seq, sitzung, id, inhalt: l.bytes(m)?.to_vec() });
+    }
+    Some(v)
+}
+
+/// Klartext einer Chat-Nachricht (wird vor dem Versand verschlüsselt): Zeit (Unix-ms), Name, Text
+pub fn chat_inhalt_schreiben(buf: &mut Vec<u8>, zeit_ms: u64, name: &str, text: &str) {
+    buf.clear();
+    buf.extend_from_slice(&zeit_ms.to_le_bytes());
+    text_schreiben(buf, name);
+    let mut n = text.len().min(CHAT_MAX_TEXT);
+    while !text.is_char_boundary(n) {
+        n -= 1;
+    }
+    buf.extend_from_slice(&(n as u16).to_le_bytes());
+    buf.extend_from_slice(&text.as_bytes()[..n]);
+}
+
+pub fn chat_inhalt_lesen(buf: &[u8]) -> Option<(u64, String, String)> {
+    let mut l = Leser::neu(buf, 0);
+    let zeit = l.u64()?;
+    let name = l.text()?;
+    let n = l.u16()? as usize;
+    Some((zeit, name, String::from_utf8_lossy(l.bytes(n)?).into_owned()))
 }
 
 pub fn pruefung_schreiben(buf: &mut Vec<u8>, keks: u64) {
@@ -457,6 +573,7 @@ mod tests {
             metronom: Metronom { an: true, bpm: 96.5, takt: 3, start_us: 789, stand: 2 },
             aufnahme: Aufnahme { an: true, start_us: 5, name: "2026_12_01_1538".into() },
             spur: Spur { an: true, kennung: [3; 32], datei: "Schlagzeug_96bpm.mp3".into(), start_us: 77, stand: 4 },
+            chat: Some(17),
         };
         s.schreiben(&mut b);
         let s2 = Stand::lesen(&b).unwrap();
@@ -465,7 +582,37 @@ mod tests {
         assert_eq!(s2.metronom, s.metronom);
         assert_eq!(s2.aufnahme, s.aufnahme);
         assert_eq!(s2.spur, s.spur);
+        assert_eq!(s2.chat, Some(17));
         assert_eq!((s2.zeit_app, s2.zeit_server), (123, 456));
         assert_eq!(Hallo::lesen(&{ let mut b = Vec::new(); h.schreiben(&mut b, 1); b }).unwrap().zeit, 123);
+    }
+
+    #[test]
+    fn chat_pakete() {
+        let mut b = Vec::new();
+        chat_inhalt_schreiben(&mut b, 1234, "Musikraum", "Hallo 👋 https://example.org");
+        assert_eq!(chat_inhalt_lesen(&b), Some((1234, "Musikraum".into(), "Hallo 👋 https://example.org".into())));
+        let inhalt = b.clone();
+        chat_schreiben(&mut b, 9, 77, &inhalt);
+        assert_eq!(kopf_lesen(&b), Some((T_CHAT, 9)));
+        assert_eq!(chat_lesen(&b), Some((77, inhalt.clone())));
+        chat_holen_schreiben(&mut b, 9, 5);
+        assert_eq!(chat_holen_lesen(&b), Some(5));
+        // viele große Nachrichten: Paket bleibt unter MAX_PAKET, mindestens eine
+        let gross: Vec<ChatEintrag> = (1..=5).map(|k| ChatEintrag { seq: k, sitzung: 3, id: k, inhalt: vec![k as u8; 900] }).collect();
+        let refs: Vec<&ChatEintrag> = gross.iter().collect();
+        let n = chat_daten_schreiben(&mut b, &refs);
+        assert_eq!(n, 1);
+        assert!(b.len() <= MAX_PAKET);
+        assert_eq!(chat_daten_lesen(&b).unwrap(), vec![gross[0].clone()]);
+        let klein: Vec<ChatEintrag> = (1..=5).map(|k| ChatEintrag { seq: k, sitzung: 3, id: k, inhalt: vec![1; 100] }).collect();
+        let refs: Vec<&ChatEintrag> = klein.iter().collect();
+        assert_eq!(chat_daten_schreiben(&mut b, &refs), 5);
+        assert_eq!(chat_daten_lesen(&b).unwrap().len(), 5);
+        // alter Stand ohne Chat-Feld
+        let s = Stand { status: 0, du: "1.2.3.4:5".parse().unwrap(), andere: vec![], zeit_app: 0, zeit_server: 0, metronom: Metronom::default(), aufnahme: Aufnahme::default(), spur: Spur::default(), chat: None };
+        s.schreiben(&mut b);
+        b.truncate(b.len() - 4);
+        assert_eq!(Stand::lesen(&b).unwrap().chat, None);
     }
 }

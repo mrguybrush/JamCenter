@@ -141,8 +141,14 @@ pub fn laufen(args: &[String]) {
 
     let start = Instant::now();
     let metronom_wunsch = std::env::var("KB_METRONOM").ok();
+    // KB_CHAT="Text": nach 2 s als Chat-Nachricht senden (mehrere mit | getrennt, je eine pro Sekunde)
+    let chat: Vec<String> = std::env::var("KB_CHAT").map(|t| t.split('|').map(String::from).collect()).unwrap_or_default();
     while start.elapsed() < Duration::from_secs(dauer) {
         thread::sleep(Duration::from_secs(1));
+        let s = start.elapsed().as_secs() as usize;
+        if s >= 2 && s - 2 < chat.len() {
+            g.chat_raus.lock().unwrap().push(chat[s - 2].clone());
+        }
         if start.elapsed().as_secs() == 3 {
             // KB_METRONOM="bpm,takt" (oder "aus"): Metronom für den ganzen Raum umstellen
             if let Some(w) = &metronom_wunsch {
@@ -217,6 +223,13 @@ pub fn laufen(args: &[String]) {
             }
         }
     }
+    let c = g.chat.lock().unwrap();
+    println!("Chat (Stand {}, Server {:?}, offen {}): {} Nachrichten", c.seq, c.verfuegbar, c.offen, c.nachrichten.len());
+    for n in &c.nachrichten {
+        println!("  CHAT {} {}: {}", if n.eigen { "ich" } else { "fremd" }, n.name, n.text);
+    }
+    println!("Online: {:?}", g.online.lock().unwrap());
+    drop(c);
     g.stop.store(true, Relaxed);
     let _ = t_auf.join();
     let _ = t_wie.join();

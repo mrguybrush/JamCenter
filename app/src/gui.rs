@@ -62,6 +62,11 @@ const ID_AUFNAHME: i32 = 152;
 const ID_AUFNAHMEN: i32 = 153;
 const ID_AUFN_METRONOM: i32 = 154;
 const ID_QUELLEN: i32 = 155;
+const ID_CHAT: i32 = 156;
+// Chatfenster
+const ID_CH_VERLAUF: i32 = 4000;
+const ID_CH_EINGABE: i32 = 4001;
+const ID_CH_SENDEN: i32 = 4002;
 // Fenster „Weitere Quellen“: Schalter = QU_ID + i
 const ID_QU_FERTIG: i32 = 3990;
 const QU_ID: i32 = 4000;
@@ -896,6 +901,17 @@ struct Anleitung {
     hwnd: HWND,
 }
 
+/// Chatfenster des Raums
+struct ChatFenster {
+    hwnd: HWND,
+    verlauf: HWND,
+    eingabe: HWND,
+    online: HWND,
+    status: HWND,
+    /// so viele Nachrichten stehen schon im Verlauf
+    gezeigt: usize,
+}
+
 /// Fenster „Weitere Quellen“
 struct QuellenFenster {
     hwnd: HWND,
@@ -974,6 +990,14 @@ struct App {
     /// zwischengespeicherter Hintergrund des Hauptfensters
     bg: HBITMAP,
     al: Option<Anleitung>,
+    /// Chat: Fenster, Knopf im Kopf, gelesene Nachrichten, Stand (Generation) des Chats
+    ch: Option<ChatFenster>,
+    chat_knopf: HWND,
+    chat_gelesen: usize,
+    chat_gen: u32,
+    chat_ungelesen: usize,
+    /// ältere Nachrichten (Verlauf beim Verbinden) gelten als gelesen
+    chat_seit_ms: u64,
     /// Programmsymbol in Kopfgröße (aus der exe, fehlt beim Bauen ohne icon_setzen.ps1)
     logo: HICON,
 }
@@ -1078,6 +1102,7 @@ impl App {
         let grau = C_TEXT2;
         let anl = self.knopf_in(h, "Eigener Server …", (744, 14, 160, 30), ID_ANLEITUNG, 0, f);
         let _ = anl;
+        self.chat_knopf = self.knopf_in(h, "Chat", (628, 14, 108, 30), ID_CHAT, 0, f);
 
         // Karte VERBINDUNG
         self.karten.push((self.pr(16, 64, 440, 176), "VERBINDUNG"));
@@ -1089,7 +1114,12 @@ impl App {
         let name = self.feld_in(h, &e.name, (112, 131, 328, 26), ID_NAME, false);
         self.label_in(h, "Server", (32, 169, 76, 20), grau, f);
         let server = self.feld_in(h, &e.server, (112, 165, 328, 26), ID_SERVER, false);
-        self.label_in(h, "leer = voreingestellter Jamcenter-Server · UDP 3478, 443, 47800", (112, 197, 328, 32), grau, fk);
+        let hinweis_server = if protokoll::STANDARD_SERVER.is_empty() {
+            "Adresse des Jamcenter-Servers (beide Seiten gleich) · UDP 3478, 443, 47800"
+        } else {
+            "leer = voreingestellter Jamcenter-Server · UDP 3478, 443, 47800"
+        };
+        self.label_in(h, hinweis_server, (112, 197, 328, 32), grau, fk);
 
         // Karte AUDIO
         self.karten.push((self.pr(16, 252, 440, 300), "AUDIO"));
@@ -1482,6 +1512,7 @@ impl App {
             }
             ID_ANLEITUNG if code == BN_CLICKED => self.anleitung_oeffnen(),
             ID_AUFNAHMEN if code == BN_CLICKED => self.aufnahmen_oeffnen(),
+            ID_CHAT if code == BN_CLICKED => self.chat_oeffnen(),
             ID_QUELLEN if code == BN_CLICKED => self.quellen_oeffnen(),
             ID_AUFNAHME if code == BN_CLICKED => self.aufnahme_umschalten(),
             ID_AUFN_METRONOM => {
@@ -1670,6 +1701,7 @@ impl App {
         self.takt = self.takt.wrapping_add(1);
         self.spur_takt();
         self.anhoeren_takt();
+        self.chat_takt();
         let g = self.geteilt.clone();
         let a = &g.anzeige;
         self.anz_ein = a.pegel_ein.nehmen().max(self.anz_ein * 0.82);
@@ -3333,6 +3365,226 @@ impl App {
         }
     }
 
+    // ------------------------------------------------------------ Chat des Raums
+    unsafe fn chat_oeffnen(&mut self) {
+        if let Some(ch) = &self.ch {
+            let _ = ShowWindow(ch.hwnd, SW_RESTORE);
+            let _ = SetForegroundWindow(ch.hwnd);
+            return;
+        }
+        // RichEdit (Verlauf mit anklickbaren Links)
+        let _ = windows::Win32::System::LibraryLoader::LoadLibraryW(w!("Msftedit.dll"));
+        let stil = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
+        let mut r = RECT { left: 0, top: 0, right: self.p(620), bottom: self.p(500) };
+        let _ = AdjustWindowRectEx(&mut r, stil, false, WINDOW_EX_STYLE(0));
+        let raum = self.einst.raum.trim().to_string();
+        let titel = if raum.is_empty() { "Jamcenter – Chat".to_string() } else { format!("Jamcenter – Chat im Raum „{raum}“") };
+        let Ok(fenster) = CreateWindowExW(
+            WS_EX_CONTROLPARENT,
+            w!("JamcenterChat"),
+            &HSTRING::from(titel),
+            stil,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            r.right - r.left,
+            r.bottom - r.top,
+            self.hwnd,
+            HMENU::default(),
+            self.hinst,
+            None,
+        ) else {
+            return;
+        };
+        dunkle_titelleiste(fenster);
+        self.label_in(fenster, "CHAT", (20, 18, 200, 20), C_TEXT2, self.font_titel);
+        let verlauf = self.ctl_in(
+            fenster,
+            w!("RICHEDIT50W"),
+            "",
+            (ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL) as u32 | WS_VSCROLL.0,
+            WINDOW_EX_STYLE(0),
+            (20, 48, 408, 372),
+            ID_CH_VERLAUF,
+            self.font,
+        );
+        let _ = SetWindowTheme(verlauf, w!("DarkMode_Explorer"), PCWSTR::null());
+        use windows::Win32::UI::Controls::RichEdit::*;
+        SendMessageW(verlauf, EM_SETBKGNDCOLOR, WPARAM(0), LPARAM(C_FELD as isize));
+        SendMessageW(verlauf, EM_AUTOURLDETECT, WPARAM(1), LPARAM(0));
+        SendMessageW(verlauf, EM_SETEVENTMASK, WPARAM(0), LPARAM(ENM_LINK as isize));
+        // Innenabstand
+        let mut rr = RECT::default();
+        let _ = GetClientRect(verlauf, &mut rr);
+        let rand = self.p(10);
+        let innen = RECT { left: rand, top: rand / 2, right: rr.right - rand, bottom: rr.bottom - rand / 2 };
+        SendMessageW(verlauf, EM_SETRECT, WPARAM(0), LPARAM(&innen as *const RECT as isize));
+        chat_format(verlauf, C_TEXT, false, SCF_ALL);
+        self.label_in(fenster, "ONLINE", (448, 48, 152, 20), C_TEXT2, self.font_titel);
+        let online = self.label_in(fenster, "", (448, 76, 152, 250), C_TEXT, self.font);
+        let status = self.label_in(fenster, "", (448, 336, 152, 84), C_TEXT2, self.font_klein);
+        let eingabe = self.feld_in(fenster, "", (20, 436, 408, 34), ID_CH_EINGABE, false);
+        SendMessageW(eingabe, EM_LIMITTEXT, WPARAM(2000), LPARAM(0));
+        self.knopf_in(fenster, "Senden", (448, 436, 152, 34), ID_CH_SENDEN, K_PRIMAER, self.font_fett);
+        let _ = ShowWindow(fenster, SW_SHOW);
+        let _ = SetFocus(eingabe);
+        self.ch = Some(ChatFenster { hwnd: fenster, verlauf, eingabe, online, status, gezeigt: 0 });
+        self.chat_takt();
+    }
+
+    unsafe fn chat_schliessen(&mut self) {
+        if let Some(ch) = self.ch.take() {
+            let _ = DestroyWindow(ch.hwnd);
+        }
+    }
+
+    /// Eingabe verschicken (lange Texte in mehreren Nachrichten)
+    unsafe fn chat_senden(&mut self) {
+        let Some(ch) = &self.ch else { return };
+        let eingabe = ch.eingabe;
+        let text = text_von(eingabe).trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        if self.sitzung.is_none() {
+            hinweis(ch.hwnd, "Erst verbinden: Der Chat läuft über die Verbindung zum Raum.");
+            return;
+        }
+        let mut teile = Vec::new();
+        let mut rest = text.as_str();
+        while !rest.is_empty() {
+            let mut n = rest.len().min(protokoll::CHAT_MAX_TEXT);
+            while !rest.is_char_boundary(n) {
+                n -= 1;
+            }
+            teile.push(rest[..n].to_string());
+            rest = &rest[n..];
+        }
+        self.geteilt.chat_raus.lock().unwrap().extend(teile);
+        let _ = SetWindowTextW(eingabe, w!(""));
+        let _ = SetFocus(eingabe);
+    }
+
+    /// Verlauf, Online-Liste und Knopf „Chat (n)“ nachführen
+    unsafe fn chat_takt(&mut self) {
+        let g = self.geteilt.clone();
+        let c = g.chat.lock().unwrap();
+        if c.generation != self.chat_gen {
+            self.chat_gen = c.generation;
+            self.chat_gelesen = 0;
+            self.chat_seit_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0).saturating_sub(5000);
+            if let Some(ch) = &mut self.ch {
+                ch.gezeigt = 0;
+                let _ = SetWindowTextW(ch.verlauf, w!(""));
+            }
+        }
+        let anzahl = c.nachrichten.len();
+        let verbunden = self.sitzung.is_some();
+        let status = if !verbunden {
+            "Nicht verbunden – zum Chatten erst verbinden."
+        } else if c.verfuegbar == Some(false) {
+            "Der Server kann noch keinen Chat (Server aktualisieren)."
+        } else if c.offen > 0 {
+            "Wird gesendet …"
+        } else {
+            "Links öffnen sich im Browser."
+        };
+        let neue: Vec<crate::gemeinsam::ChatNachricht> = match &self.ch {
+            Some(ch) if ch.gezeigt < anzahl => c.nachrichten[ch.gezeigt..].to_vec(),
+            _ => Vec::new(),
+        };
+        let seit = self.chat_seit_ms;
+        let ungelesen_neu = if self.ch.is_some() { 0 } else { c.nachrichten.iter().skip(self.chat_gelesen).filter(|n| !n.eigen && n.zeit_ms >= seit).count() };
+        drop(c);
+        if let Some(ch) = &mut self.ch {
+            for n in &neue {
+                chat_eintrag(ch.verlauf, n);
+            }
+            if !neue.is_empty() {
+                SendMessageW(ch.verlauf, WM_VSCROLL, WPARAM(SB_BOTTOM.0 as usize), LPARAM(0));
+            }
+            ch.gezeigt = anzahl;
+            self.chat_gelesen = anzahl;
+            let mut namen = Vec::new();
+            if verbunden {
+                let ich = self.einst.name.trim();
+                namen.push(format!("● Du ({})", if ich.is_empty() { "Jamcenter" } else { ich }));
+                for n in g.online.lock().unwrap().iter() {
+                    namen.push(format!("● {}", if n.is_empty() { "Ohne Namen" } else { n }));
+                }
+                if namen.len() == 1 {
+                    namen.push("Sonst ist niemand im Raum.".into());
+                }
+            }
+            let (online, st) = (ch.online, ch.status);
+            self.text_setzen(online, &namen.join("\n"));
+            self.text_setzen(st, status);
+        }
+        if ungelesen_neu != self.chat_ungelesen {
+            if ungelesen_neu > self.chat_ungelesen && GetForegroundWindow() != self.hwnd {
+                let _ = FlashWindow(self.hwnd, true);
+            }
+            self.chat_ungelesen = ungelesen_neu;
+            let k = self.chat_knopf;
+            let t = if ungelesen_neu > 0 { format!("Chat ({ungelesen_neu})") } else { "Chat".to_string() };
+            self.text_setzen(k, &t);
+            art_setzen(k, K_PRIMAER, ungelesen_neu > 0);
+            let _ = InvalidateRect(k, None, false);
+        }
+    }
+
+    unsafe fn chat_nachricht(&mut self, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+        use windows::Win32::UI::Controls::RichEdit::*;
+        let fenster = self.ch.as_ref()?.hwnd;
+        match msg {
+            WM_COMMAND => {
+                let id = (wp.0 & 0xFFFF) as i32;
+                // 1 = Enter im Eingabefeld (IsDialogMessage)
+                if id == ID_CH_SENDEN || id == 1 {
+                    self.chat_senden();
+                }
+                Some(LRESULT(0))
+            }
+            WM_NOTIFY => {
+                let kopf = &*(lp.0 as *const NMHDR);
+                if kopf.code == EN_LINK {
+                    let l = &*(lp.0 as *const ENLINK);
+                    if l.msg == WM_LBUTTONUP {
+                        let laenge = (l.chrg.cpMax - l.chrg.cpMin).clamp(0, 4000) as usize;
+                        let mut puffer = vec![0u16; laenge + 1];
+                        let mut tr = TEXTRANGEW { chrg: l.chrg, lpstrText: windows::core::PWSTR(puffer.as_mut_ptr()) };
+                        SendMessageW(kopf.hwndFrom, EM_GETTEXTRANGE, WPARAM(0), LPARAM(&mut tr as *mut TEXTRANGEW as isize));
+                        let n = puffer.iter().position(|&c| c == 0).unwrap_or(laenge);
+                        if let Some(url) = link_url(&String::from_utf16_lossy(&puffer[..n])) {
+                            ShellExecuteW(fenster, w!("open"), &HSTRING::from(url), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
+                        }
+                        return Some(LRESULT(1));
+                    }
+                }
+                None
+            }
+            WM_PAINT => {
+                let mut ps = PAINTSTRUCT::default();
+                let hdc = BeginPaint(fenster, &mut ps);
+                fuellen(hdc, &ps.rcPaint, C_KARTE);
+                let _ = EndPaint(fenster, &ps);
+                Some(LRESULT(0))
+            }
+            WM_ACTIVATE => {
+                if (wp.0 & 0xFFFF) != 0 {
+                    if let Some(ch) = &self.ch {
+                        let _ = SetFocus(ch.eingabe);
+                    }
+                }
+                Some(LRESULT(0))
+            }
+            WM_CLOSE => {
+                self.chat_schliessen();
+                Some(LRESULT(0))
+            }
+            _ => None,
+        }
+    }
+
     // ------------------------------------------------------------ Anleitung eigener Server
     unsafe fn anleitung_oeffnen(&mut self) {
         if let Some(a) = &self.al {
@@ -3486,6 +3738,80 @@ unsafe fn dunkle_titelleiste(h: HWND) {
     let _ = DwmSetWindowAttribute(h, DWMWA_CAPTION_COLOR, &farbe as *const _ as _, 4);
 }
 
+/// Schriftformat für die Auswahl (bzw. alles) im Chatverlauf setzen
+unsafe fn chat_format(h: HWND, farbe: u32, fett: bool, wo: u32) {
+    use windows::Win32::UI::Controls::RichEdit::*;
+    let mut cf = CHARFORMATW {
+        cbSize: std::mem::size_of::<CHARFORMATW>() as u32,
+        dwMask: CFM_COLOR | CFM_BOLD | CFM_FACE | CFM_SIZE,
+        dwEffects: if fett { CFE_BOLD } else { CFE_EFFECTS(0) },
+        yHeight: 200,
+        crTextColor: COLORREF(farbe),
+        ..Default::default()
+    };
+    for (i, c) in "Segoe UI".encode_utf16().enumerate() {
+        cf.szFaceName[i] = c;
+    }
+    SendMessageW(h, EM_SETCHARFORMAT, WPARAM(wo as usize), LPARAM(&cf as *const CHARFORMATW as isize));
+}
+
+/// Text am Ende des Chatverlaufs anhängen
+unsafe fn chat_anhaengen(h: HWND, text: &str, farbe: u32, fett: bool) {
+    use windows::Win32::UI::Controls::RichEdit::SCF_SELECTION;
+    SendMessageW(h, EM_SETSEL, WPARAM(usize::MAX), LPARAM(-1));
+    chat_format(h, farbe, fett, SCF_SELECTION);
+    let t = wide(text);
+    SendMessageW(h, EM_REPLACESEL, WPARAM(0), LPARAM(t.as_ptr() as isize));
+}
+
+/// Eine Nachricht: Kopf (Name · Uhrzeit) und Text
+unsafe fn chat_eintrag(h: HWND, n: &crate::gemeinsam::ChatNachricht) {
+    let leer = SendMessageW(h, WM_GETTEXTLENGTH, WPARAM(0), LPARAM(0)).0 == 0;
+    let vorne = if leer { "" } else { "\r\r" };
+    if n.zeit_ms == 0 {
+        chat_anhaengen(h, &format!("{vorne}{}", n.text), C_ORANGE, false);
+        return;
+    }
+    let name = if n.eigen { "Du".to_string() } else if n.name.trim().is_empty() { "Ohne Namen".to_string() } else { n.name.clone() };
+    chat_anhaengen(h, &format!("{vorne}{name}"), if n.eigen { C_TEXT2 } else { C_AKZENT }, true);
+    chat_anhaengen(h, &format!("  {}\r", chat_zeit(n.zeit_ms)), C_TEXT2, false);
+    chat_anhaengen(h, &n.text.replace("\r\n", "\r").replace('\n', "\r"), C_TEXT, false);
+}
+
+/// Unix-ms als Ortszeit „15:38“ (heute) bzw. „27.11. 15:38“
+fn chat_zeit(ms: u64) -> String {
+    use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
+    use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+    let ticks = ms.saturating_mul(10_000) + 116_444_736_000_000_000;
+    let ft = FILETIME { dwLowDateTime: ticks as u32, dwHighDateTime: (ticks >> 32) as u32 };
+    unsafe {
+        let mut utc = SYSTEMTIME::default();
+        let mut ort = SYSTEMTIME::default();
+        if FileTimeToSystemTime(&ft, &mut utc).is_err() || SystemTimeToTzSpecificLocalTime(None, &utc, &mut ort).is_err() {
+            return String::new();
+        }
+        let heute = GetLocalTime();
+        if (heute.wYear, heute.wMonth, heute.wDay) == (ort.wYear, ort.wMonth, ort.wDay) {
+            format!("{:02}:{:02}", ort.wHour, ort.wMinute)
+        } else {
+            format!("{:02}.{:02}. {:02}:{:02}", ort.wDay, ort.wMonth, ort.wHour, ort.wMinute)
+        }
+    }
+}
+
+/// Nur Web-Adressen öffnen (keine Programme/Dateien aus fremden Nachrichten)
+fn link_url(t: &str) -> Option<String> {
+    let t = t.trim();
+    let klein = t.to_ascii_lowercase();
+    if klein.starts_with("https://") || klein.starts_with("http://") {
+        Some(t.to_string())
+    } else if klein.starts_with("www.") {
+        Some(format!("https://{t}"))
+    } else {
+        None
+    }
+}
+
 extern "system" fn fensterfunktion(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
         match msg {
@@ -3542,6 +3868,8 @@ extern "system" fn fensterfunktion(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 app.aufnahmen_nachricht(msg, wp, lp)
             } else if app.al.as_ref().is_some_and(|m| m.hwnd == hwnd) {
                 app.anleitung_nachricht(msg, wp)
+            } else if app.ch.as_ref().is_some_and(|m| m.hwnd == hwnd) {
+                app.chat_nachricht(msg, wp, lp)
             } else {
                 None
             }
@@ -3581,6 +3909,7 @@ pub fn ausfuehren() {
         RegisterClassExW(&WNDCLASSEXW { lpszClassName: w!("JamcenterEffekte"), ..wc });
         RegisterClassExW(&WNDCLASSEXW { lpszClassName: w!("JamcenterAufnahmen"), ..wc });
         RegisterClassExW(&WNDCLASSEXW { lpszClassName: w!("JamcenterQuellen"), ..wc });
+        RegisterClassExW(&WNDCLASSEXW { lpszClassName: w!("JamcenterChat"), ..wc });
         let dpi = GetDpiForSystem().max(96);
         let s = dpi as f32 / 96.0;
         SKALA.store(s.to_bits(), Relaxed);
@@ -3657,6 +3986,12 @@ pub fn ausfuehren() {
             aufn_war_an: false,
             bg: HBITMAP::default(),
             al: None,
+            ch: None,
+            chat_knopf: HWND::default(),
+            chat_gelesen: 0,
+            chat_gen: 0,
+            chat_ungelesen: 0,
+            chat_seit_ms: 0,
             logo: HICON(LoadImageW(hinst, PCWSTR(1 as _), IMAGE_ICON, (40.0 * s) as i32, (40.0 * s) as i32, LR_DEFAULTCOLOR).unwrap_or_default().0),
         };
         app.aufbauen();

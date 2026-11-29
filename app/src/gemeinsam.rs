@@ -304,6 +304,11 @@ pub struct Geteilt {
     pub spur_wunsch: Mutex<Option<(bool, [u8; 32], String, u32)>>,
     /// geladene Spur (Stereo-Paare PCM16) für die Wiedergabe
     pub spur_ton: Mutex<Option<SpurTon>>,
+    /// Chat des Raums (Netz-Thread schreibt, Oberfläche liest) und noch zu sendende Texte
+    pub chat: Mutex<Chat>,
+    pub chat_raus: Mutex<Vec<String>>,
+    /// Namen der anderen im Raum (laut Server)
+    pub online: Mutex<Vec<String>>,
     /// Wunsch der Oberfläche: (an, Ablage-Kennung, Name, Klangform des Metronoms falls mit aufnehmen)
     pub aufnahme_wunsch: Mutex<Option<(bool, [u8; 32], String, Option<u8>)>>,
 }
@@ -394,6 +399,9 @@ impl Geteilt {
             spur_datei: Mutex::new((String::new(), [0; 32])),
             spur_wunsch: Mutex::new(None),
             spur_ton: Mutex::new(None),
+            chat: Mutex::new(Chat::default()),
+            chat_raus: Mutex::new(Vec::new()),
+            online: Mutex::new(Vec::new()),
             aufnahme_an: AtomicBool::new(false),
             aufnahme_start: AtomicU64::new(0),
             aufnahme_name: Mutex::new(String::new()),
@@ -437,6 +445,13 @@ impl Geteilt {
         *self.aufnahme_wunsch.lock().unwrap() = None;
         self.spur_an.store(false, Relaxed);
         *self.spur_wunsch.lock().unwrap() = None;
+        // der Verlauf kommt nach dem Verbinden wieder vom Server
+        let mut c = self.chat.lock().unwrap();
+        let generation = c.generation.wrapping_add(1);
+        *c = Chat { generation, ..Chat::default() };
+        drop(c);
+        self.chat_raus.lock().unwrap().clear();
+        self.online.lock().unwrap().clear();
     }
 
     pub fn fehler(&self, text: impl Into<String>) {
@@ -860,6 +875,29 @@ mod tests {
         assert_eq!(fx.eq_gain[0].get(), 3.0);
         assert_eq!(fx.eq_gain[4].get(), -2.0);
     }
+}
+
+/// Eine Chat-Nachricht zur Anzeige
+#[derive(Clone, Debug)]
+pub struct ChatNachricht {
+    pub eigen: bool,
+    pub name: String,
+    pub text: String,
+    /// Zeit des Absenders (Unix-ms); 0 = Hinweis der App selbst
+    pub zeit_ms: u64,
+}
+
+#[derive(Default, Debug)]
+pub struct Chat {
+    pub nachrichten: Vec<ChatNachricht>,
+    /// höchste bekannte Folgenummer des Servers
+    pub seq: u32,
+    /// Server kann Chat (None = noch unbekannt)
+    pub verfuegbar: Option<bool>,
+    /// zählt jedes Zurücksetzen hoch (Oberfläche baut dann neu auf)
+    pub generation: u32,
+    /// noch nicht bestätigte eigene Nachrichten
+    pub offen: usize,
 }
 
 /// Geladene Spur: Schlüssel (Kennung+Datei), Rate, Stereo-Paare

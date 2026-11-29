@@ -464,6 +464,10 @@ struct Netz {
     aufnahme_offen: Option<((bool, [u8; 32], String, Option<u8>), Option<Instant>, u32)>,
     /// Spur-Wunsch, Stand des Servers beim Wunsch, letzter Versand, Versuche
     spur_offen: Option<((bool, [u8; 32], String, u32), u32, Option<Instant>, u32)>,
+    /// eigene Chat-Nachrichten bis zur Bestätigung: (Kennung, verschlüsselter Inhalt, Text, letzter Versand, Versuche)
+    chat_offen: Vec<(u32, Vec<u8>, String, Option<Instant>, u32)>,
+    /// letzte Anfrage nach fehlenden Nachrichten
+    chat_geholt: Option<Instant>,
 }
 
 fn ms_seit(t: Option<Instant>) -> f32 {
@@ -609,6 +613,21 @@ impl Netz {
                 self.spur_offen = None;
             }
         }
+        if st.status == STATUS_OK {
+            *g.online.lock().unwrap() = st.andere.iter().map(|t| t.name.clone()).collect();
+            let mut c = g.chat.lock().unwrap();
+            c.verfuegbar = Some(st.chat.is_some());
+            let srv = st.chat.unwrap_or(0);
+            // Server neu gestartet (Verlauf weg): ab seinem Stand weiterzählen
+            if srv < c.seq {
+                c.seq = srv;
+            }
+            let fehlt = srv > c.seq;
+            drop(c);
+            if fehlt {
+                self.chat_holen(false);
+            }
+        }
         let a = &self.d.geteilt.anzeige;
         match st.status {
             STATUS_VOLL => {
@@ -659,6 +678,11 @@ impl Netz {
                     self.hallo_senden();
                 }
             }
+            T_CHAT_DATEN if vom_server => {
+                if let Some(liste) = chat_daten_lesen(buf) {
+                    self.chat_daten(liste);
+                }
+            }
             T_STAND if vom_server => {
                 if self.server.is_none() {
                     self.server = Some(von);
@@ -699,6 +723,95 @@ impl Netz {
             }
             _ => {}
         }
+    }
+
+    /// Fehlende Chat-Nachrichten beim Server anfragen (höchstens alle 300 ms, außer `sofort`)
+    fn chat_holen(&mut self, sofort: bool) {
+        let Some(srv) = self.server else { return };
+        if !sofort && self.chat_geholt.is_some_and(|t| t.elapsed() < Duration::from_millis(300)) {
+            return;
+        }
+        self.chat_geholt = Some(Instant::now());
+        let ab = self.d.geteilt.chat.lock().unwrap().seq;
+        chat_holen_schreiben(&mut self.raus, self.d.krypto.sitzung, ab);
+        self.senden(srv);
+    }
+
+    /// Nachrichten vom Server: nur lückenlos übernehmen (sonst fehlende nachfragen)
+    fn chat_daten(&mut self, liste: Vec<ChatEintrag>) {
+        let g = self.d.geteilt.clone();
+        let mut c = g.chat.lock().unwrap();
+        let mut luecke = false;
+        let mut neu = 0;
+        for e in liste {
+            if e.seq <= c.seq {
+                continue;
+            }
+            if e.seq != c.seq + 1 {
+                luecke = true;
+                break;
+            }
+            c.seq = e.seq;
+            neu += 1;
+            let eigen = e.sitzung == self.d.krypto.sitzung;
+            if eigen {
+                self.chat_offen.retain(|o| o.0 != e.id);
+            }
+            let mut inhalt = e.inhalt;
+            // anderes Passwort im gleichen Raum: nicht lesbar, überspringen
+            if let Some((_, _, klar)) = self.d.krypto.oeffnen(&mut inhalt) {
+                if let Some((zeit_ms, name, text)) = chat_inhalt_lesen(klar) {
+                    c.nachrichten.push(crate::gemeinsam::ChatNachricht { eigen, name, text, zeit_ms });
+                }
+            }
+        }
+        c.offen = self.chat_offen.len();
+        drop(c);
+        // volles Paket = es kommen vielleicht noch mehr
+        if luecke || neu >= 1 {
+            self.chat_holen(neu > 0 && !luecke);
+        }
+    }
+
+    /// Neue eigene Texte verschlüsseln und (bis zur Bestätigung wiederholt) an den Server schicken
+    fn chat_senden(&mut self, jetzt: Instant) {
+        let g = self.d.geteilt.clone();
+        let texte: Vec<String> = std::mem::take(&mut *g.chat_raus.lock().unwrap());
+        for t in texte {
+            let mut id = [0u8; 4];
+            let _ = getrandom::getrandom(&mut id);
+            let zeit_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
+            let mut klar = Vec::new();
+            chat_inhalt_schreiben(&mut klar, zeit_ms, &self.d.name, &t);
+            let mut inhalt = Vec::new();
+            self.d.krypto.versiegeln(T_CHAT_INHALT, &klar, &mut inhalt);
+            self.chat_offen.push((u32::from_le_bytes(id), inhalt, t, None, 0));
+        }
+        let Some(srv) = self.server else { return };
+        let mut aufgegeben = Vec::new();
+        for i in 0..self.chat_offen.len() {
+            let (id, ref inhalt, _, zuletzt, versuche) = self.chat_offen[i];
+            if zuletzt.is_some_and(|t| jetzt.duration_since(t) < Duration::from_millis(600)) {
+                continue;
+            }
+            if versuche >= 10 {
+                aufgegeben.push(id);
+                continue;
+            }
+            chat_schreiben(&mut self.raus, self.d.krypto.sitzung, id, inhalt);
+            let _ = self.d.sock.send_to(&self.raus, srv);
+            self.chat_offen[i].3 = Some(jetzt);
+            self.chat_offen[i].4 += 1;
+        }
+        let mut c = g.chat.lock().unwrap();
+        for id in aufgegeben {
+            if let Some(p) = self.chat_offen.iter().position(|o| o.0 == id) {
+                let o = self.chat_offen.remove(p);
+                let grund = if c.verfuegbar == Some(false) { "der Server kann noch keinen Chat" } else { "keine Antwort vom Server" };
+                c.nachrichten.push(crate::gemeinsam::ChatNachricht { eigen: true, name: String::new(), text: format!("Nicht gesendet ({grund}): {}", o.2), zeit_ms: 0 });
+            }
+        }
+        c.offen = self.chat_offen.len();
     }
 
     fn audio(&mut self, k: &[u8]) {
@@ -865,6 +978,7 @@ impl Netz {
             }
         }
         g.server_ziel.store(ziel_kodieren(self.server), Relaxed);
+        self.chat_senden(jetzt);
 
         // Pings: über den Server und direkt (Lochstanzen)
         let direkt_ok = ms_seit(self.direkt_zuletzt) < 1200.0;
@@ -1019,6 +1133,8 @@ pub fn laufen(d: NetzDaten, empfang: Empfang) {
         metronom_offen: None,
         aufnahme_offen: None,
         spur_offen: None,
+        chat_offen: Vec::new(),
+        chat_geholt: None,
     };
     let mut buf = [0u8; 2048];
     while !n.d.geteilt.stop.load(Relaxed) {

@@ -72,6 +72,15 @@ Einstellungen `%APPDATA%\Jamcenter\` (`einstellungen.txt`, Passwort per DPAPI; a
   Je Quelle eigener Thread + Ring, `zusatz::Leser` gleicht den Takt per PI-geregeltem Hermite-Resampler an (Ziel 2 Perioden + 3 ms), der Sender mischt sie in
   `senden_aus_mischer()` als Kanäle hinter dem Haupteingang (`anzeige.haupt_kanaele`, Namen/Panorama `zusatz_namen`, Mischung je Kombination über `kanal_schluessel`).
   Prüfen: `jamcenter --quelle liste|system|aus:<id>|ein:<id> [sek]` (Ausgabe nur mit umgeleiteter Standardausgabe).
+- **Chat** (1.7.0, 2026-11-29): Knopf „Chat“ im Kopf (zeigt „Chat (n)“ + rot bei Ungelesenem, Taskleiste blinkt) öffnet das Chatfenster
+  (`chat_*` in gui.rs: RichEdit „RICHEDIT50W“ aus Msftedit.dll, Links per EN_LINK → Standardbrowser, nur http/https/www – `link_url()`;
+  rechts „ONLINE“ = du + `Stand.andere`, Enter = IDOK über IsDialogMessage). Inhalt Ende-zu-Ende verschlüsselt (Raumschlüssel, Kopf
+  `T_CHAT_INHALT`), der Relay speichert je Raum die letzten 200 (`CHAT_VERLAUF`, 12 h nach dem letzten Teilnehmer weg, nur im Speicher).
+  Pakete `T_CHAT` (App→Server, Kennung gegen Doppelte, Wiederholung bis zur Bestätigung, 10 Versuche), `T_CHAT_DATEN` (Server→alle,
+  auch Absender = Bestätigung), `T_CHAT_HOLEN` (Lücken/Verlauf ab Folgenummer); `Stand.chat` = letzte Folgenummer (fehlt bei alten Servern
+  → „Server kann noch keinen Chat“). App übernimmt nur lückenlos (`netz.rs` `chat_daten`). Test: `KB_CHAT="Text|Text2" jamcenter --test …`.
+- Testen hier am PC: frisch gebaute exe bekommen keine UDP-Antworten (auch nicht localhost), bis jemand die Windows-Firewall-Abfrage
+  „Zugriff zulassen“ bestätigt – Netztests also nur nach Freigabe durch den Nutzer.
 - Stolperstein (2026-11-27): `DrawTextW` nie mit leerem Text aufrufen (leerer Vec = ungültiger Zeiger → seltener Absturz 0xC000041D in USER32).
 - Gemessen: Trust-Webcam exklusiv 3 ms Periode; Heimanschluss (Kabel) ↔ Server ~28 ms RTT; 1 ms gesamt physikalisch unmöglich
   (dem Nutzer erklärt), mit Webcam ≈ 19 ms + Netz. Nächste Ideen: Opus-Option für schwache Leitungen, Effekte auf dem Empfangsweg.

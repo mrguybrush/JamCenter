@@ -23,6 +23,15 @@ use std::time::{Duration, Instant};
 
 const ZEITLIMIT: Duration = Duration::from_secs(6);
 const MAX_RAEUME: usize = 500;
+/// Chat-Verlauf eines leeren Raums so lange aufheben
+const CHAT_AUFHEBEN: Duration = Duration::from_secs(12 * 3600);
+
+/// Chat eines Raums (Inhalte verschlüsselt – der Server kann sie nicht lesen)
+struct ChatVerlauf {
+    eintraege: std::collections::VecDeque<ChatEintrag>,
+    seq: u32,
+    zuletzt: Instant,
+}
 
 struct Mitglied {
     sitzung: u64,
@@ -41,6 +50,13 @@ struct Zustand {
     aufnahmen: HashMap<[u8; 32], Aufnahme>,
     /// Spur je Raum und der Startpunkt (ms) des letzten Wunsches (doppelte Wünsche erkennen)
     spuren: HashMap<[u8; 32], (Spur, u32, Instant)>,
+    chats: HashMap<[u8; 32], ChatVerlauf>,
+}
+
+impl Zustand {
+    fn chat_seq(&self, raum: &[u8; 32]) -> u32 {
+        self.chats.get(raum).map_or(0, |c| c.seq)
+    }
 }
 
 struct Server {
@@ -79,13 +95,13 @@ impl Server {
 
     /// Stand an ein Mitglied (andere = übrige Mitglieder des Raums)
     #[allow(clippy::too_many_arguments)]
-    fn stand_fuer(&self, mitglieder: &[Mitglied], fuer: &Mitglied, metronom: Metronom, aufnahme: &Aufnahme, spur: &Spur, zeit_app: u64, antwort: &mut Vec<u8>) {
+    fn stand_fuer(&self, mitglieder: &[Mitglied], fuer: &Mitglied, metronom: Metronom, aufnahme: &Aufnahme, spur: &Spur, chat: u32, zeit_app: u64, antwort: &mut Vec<u8>) {
         let andere = mitglieder
             .iter()
             .filter(|m| m.sitzung != fuer.sitzung)
             .map(|m| Teilnehmer { sitzung: m.sitzung, name: m.name.clone(), oeffentlich: m.adresse, lokal: m.lokal.clone() })
             .collect();
-        Stand { status: STATUS_OK, du: fuer.adresse, andere, zeit_app, zeit_server: self.uhr(), metronom, aufnahme: aufnahme.clone(), spur: spur.clone() }.schreiben(antwort);
+        Stand { status: STATUS_OK, du: fuer.adresse, andere, zeit_app, zeit_server: self.uhr(), metronom, aufnahme: aufnahme.clone(), spur: spur.clone(), chat: Some(chat) }.schreiben(antwort);
     }
 
     /// Kopie der Mitglieder eines Raums (zum Senden ohne gehaltene Sperre)
@@ -103,9 +119,10 @@ impl Server {
         let metronom = z.metronome.get(raum).copied().unwrap_or_default();
         let aufnahme = z.aufnahmen.get(raum).cloned().unwrap_or_default();
         let spur = z.spuren.get(raum).map(|s| s.0.clone()).unwrap_or_default();
+        let chat = z.chat_seq(raum);
         drop(z);
         for m in &liste {
-            self.stand_fuer(&liste, m, metronom, &aufnahme, &spur, 0, antwort);
+            self.stand_fuer(&liste, m, metronom, &aufnahme, &spur, chat, 0, antwort);
             self.senden(m.sock, antwort, m.adresse);
         }
     }
@@ -310,13 +327,59 @@ impl Server {
         let metronom = z.metronome.get(&h.raum).copied().unwrap_or_default();
         let aufnahme = z.aufnahmen.get(&h.raum).cloned().unwrap_or_default();
         let spur = z.spuren.get(&h.raum).map(|s| s.0.clone()).unwrap_or_default();
+        let chat = z.chat_seq(&h.raum);
         drop(z);
         if neu {
             println!("Raum {}: „{}“ beigetreten von {} (Port {}), jetzt {}", kurz(&h.raum), h.name, von, self.socks[idx].local_addr().map(|a| a.port()).unwrap_or(0), anzahl);
         } else if status == STATUS_VOLL {
             println!("Raum {}: „{}“ abgewiesen (Raum voll)", kurz(&h.raum), h.name);
         }
-        Stand { status, du: von, andere, zeit_app: h.zeit, zeit_server: self.uhr(), metronom, aufnahme, spur }.schreiben(antwort);
+        Stand { status, du: von, andere, zeit_app: h.zeit, zeit_server: self.uhr(), metronom, aufnahme, spur, chat: Some(chat) }.schreiben(antwort);
+        self.senden(idx, antwort, von);
+    }
+
+    /// Chat-Nachricht speichern und sofort an alle im Raum (auch den Absender = Bestätigung)
+    fn chat(&self, buf: &[u8], von: SocketAddr, sitzung: u64, antwort: &mut Vec<u8>) {
+        let Some((id, inhalt)) = chat_lesen(buf) else { return };
+        let mut z = self.zustand.lock().unwrap();
+        let Some(raum) = self.raum_von(&z, von, sitzung) else { return };
+        let liste = Self::mitglieder_kopie(&z, &raum);
+        let c = z.chats.entry(raum).or_insert_with(|| ChatVerlauf { eintraege: Default::default(), seq: 0, zuletzt: Instant::now() });
+        c.zuletzt = Instant::now();
+        // Wiederholung (Bestätigung kam nicht an): nur noch einmal an den Absender
+        if let Some(e) = c.eintraege.iter().find(|e| e.sitzung == sitzung && e.id == id) {
+            chat_daten_schreiben(antwort, &[e]);
+            drop(z);
+            if let Some(m) = liste.iter().find(|m| m.sitzung == sitzung) {
+                self.senden(m.sock, antwort, m.adresse);
+            }
+            return;
+        }
+        c.seq = c.seq.wrapping_add(1);
+        let e = ChatEintrag { seq: c.seq, sitzung, id, inhalt };
+        chat_daten_schreiben(antwort, &[&e]);
+        c.eintraege.push_back(e);
+        while c.eintraege.len() > CHAT_VERLAUF {
+            c.eintraege.pop_front();
+        }
+        drop(z);
+        for m in &liste {
+            self.senden(m.sock, antwort, m.adresse);
+        }
+    }
+
+    /// Nachrichten ab einer Folgenummer schicken (ein Paket; die App fragt bei Bedarf weiter)
+    fn chat_holen(&self, idx: usize, buf: &[u8], von: SocketAddr, sitzung: u64, antwort: &mut Vec<u8>) {
+        let Some(ab) = chat_holen_lesen(buf) else { return };
+        let z = self.zustand.lock().unwrap();
+        let Some(raum) = self.raum_von(&z, von, sitzung) else { return };
+        let Some(c) = z.chats.get(&raum) else { return };
+        let neu: Vec<&ChatEintrag> = c.eintraege.iter().filter(|e| e.seq > ab).collect();
+        if neu.is_empty() {
+            return;
+        }
+        chat_daten_schreiben(antwort, &neu);
+        drop(z);
         self.senden(idx, antwort, von);
     }
 
@@ -390,6 +453,8 @@ impl Server {
                 T_AUFNAHME => self.aufnahme(paket, von, sitzung, &mut antwort),
                 T_AUFNAHME_TON => self.aufnahme_ton(paket, von, sitzung),
                 T_SPUR => self.spur(paket, von, sitzung, &mut antwort),
+                T_CHAT => self.chat(paket, von, sitzung, &mut antwort),
+                T_CHAT_HOLEN => self.chat_holen(idx, paket, von, sitzung, &mut antwort),
                 t if t >= 0x10 => self.weiterleiten(paket, von, sitzung),
                 _ => {}
             }
@@ -410,8 +475,14 @@ impl Server {
             });
             !m.is_empty()
         });
-        let Zustand { raeume, metronome, aufnahmen, spuren, .. } = &mut *z;
+        let Zustand { raeume, metronome, aufnahmen, spuren, chats, .. } = &mut *z;
         metronome.retain(|r, _| raeume.contains_key(r));
+        chats.retain(|r, c| {
+            if raeume.contains_key(r) {
+                c.zuletzt = jetzt;
+            }
+            jetzt.duration_since(c.zuletzt) < CHAT_AUFHEBEN
+        });
         spuren.retain(|r, _| raeume.contains_key(r));
         aufnahmen.retain(|r, _| {
             let bleibt = raeume.contains_key(r);
