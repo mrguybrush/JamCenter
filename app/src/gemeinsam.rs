@@ -329,6 +329,12 @@ pub struct Geteilt {
     pub mix_raus: Mutex<Vec<(u8, String)>>,
     pub fern_mix: Mutex<Option<String>>,
     pub fern_setzen: Mutex<Option<String>>,
+    /// Video: nächstes zu sendendes Bild (JPEG), zuletzt empfangenes, eigene Vorschau, Bitrate, Zustand
+    pub video_raus: Mutex<Option<Vec<u8>>>,
+    pub video_rein: Mutex<Option<Vec<u8>>>,
+    pub video_eigen: Mutex<Option<crate::video::Bild>>,
+    pub video_kbit: AtomicF32,
+    pub video_status: Mutex<String>,
     /// Wunsch der Oberfläche: (an, Ablage-Kennung, Name, Klangform des Metronoms falls mit aufnehmen)
     pub aufnahme_wunsch: Mutex<Option<(bool, [u8; 32], String, Option<u8>)>>,
 }
@@ -433,6 +439,11 @@ impl Geteilt {
             mix_raus: Mutex::new(Vec::new()),
             fern_mix: Mutex::new(None),
             fern_setzen: Mutex::new(None),
+            video_raus: Mutex::new(None),
+            video_rein: Mutex::new(None),
+            video_eigen: Mutex::new(None),
+            video_kbit: AtomicF32::neu(0.0),
+            video_status: Mutex::new(String::new()),
             aufnahme_an: AtomicBool::new(false),
             aufnahme_start: AtomicU64::new(0),
             aufnahme_name: Mutex::new(String::new()),
@@ -519,6 +530,11 @@ pub struct Einstellungen {
     /// 0 = Vorgabe des Treibers
     pub asio_block: u32,
     pub exklusiv: bool,
+    /// weitere Quellen (zweites Interface …) exklusiv öffnen – eigener Schalter, weil der Hauptschalter bei ASIO fehlt
+    pub zusatz_exklusiv: bool,
+    /// Video: Quelle ("" = aus, "bildschirm", "kamera:<Name>") und Bilder je Sekunde
+    pub video_quelle: String,
+    pub video_fps: u32,
     pub redundanz: bool,
     pub schutz: bool,
     pub puffer_auto: bool,
@@ -554,6 +570,9 @@ impl Default for Einstellungen {
             asio_ausgang: 0,
             asio_block: 0,
             exklusiv: true,
+            zusatz_exklusiv: true,
+            video_quelle: String::new(),
+            video_fps: 15,
             redundanz: true,
             schutz: true,
             puffer_auto: false,
@@ -627,6 +646,9 @@ impl Einstellungen {
                 "asio_ausgang" => e.asio_ausgang = v.parse().unwrap_or(0),
                 "asio_block" => e.asio_block = v.parse().unwrap_or(0),
                 "exklusiv" => e.exklusiv = b,
+                "zusatz_exklusiv" => e.zusatz_exklusiv = b,
+                "video_quelle" => e.video_quelle = v,
+                "video_fps" => e.video_fps = v.parse().unwrap_or(15).clamp(1, 30),
                 "redundanz" => e.redundanz = b,
                 "schutz" => e.schutz = b,
                 "puffer_auto" if puffer_neu => e.puffer_auto = b,
@@ -653,7 +675,7 @@ impl Einstellungen {
         let _ = std::fs::create_dir_all(&o);
         let b = |x: bool| if x { "1" } else { "0" };
         let text = format!(
-            "raum={}\npasswort={}\nname={}\nserver={}\neingang={}\nausgang={}\ntreiber={}\nasio_eingang={}\nasio_ausgang={}\nasio_block={}\nexklusiv={}\nredundanz={}\nschutz={}\npuffer_auto={}\npuffer_ms={}\neingang_db={}\nlautstaerke_db={}\nmetronom_db={}\nkanaele={}\nstereo={}\nhall_groesse={}\nmetronom_klang={}\nmix_preset={}\npuffer_vorgabe=2\naufnahme_metronom={}\nzusatz={}\nspur_db={}\n",
+            "raum={}\npasswort={}\nname={}\nserver={}\neingang={}\nausgang={}\ntreiber={}\nasio_eingang={}\nasio_ausgang={}\nasio_block={}\nexklusiv={}\nredundanz={}\nschutz={}\npuffer_auto={}\npuffer_ms={}\neingang_db={}\nlautstaerke_db={}\nmetronom_db={}\nkanaele={}\nstereo={}\nhall_groesse={}\nmetronom_klang={}\nmix_preset={}\npuffer_vorgabe=2\naufnahme_metronom={}\nzusatz={}\nspur_db={}\nzusatz_exklusiv={}\nvideo_quelle={}\nvideo_fps={}\n",
             maskieren(&self.raum),
             maskieren(&crate::tresor::verpacken(&self.passwort)),
             maskieren(&self.name),
@@ -679,7 +701,10 @@ impl Einstellungen {
             maskieren(&self.mix_preset),
             b(self.aufnahme_metronom),
             maskieren(&self.zusatz),
-            self.spur_db
+            self.spur_db,
+            b(self.zusatz_exklusiv),
+            maskieren(&self.video_quelle),
+            self.video_fps
         );
         let _ = std::fs::write(o.join("einstellungen.txt"), text);
     }

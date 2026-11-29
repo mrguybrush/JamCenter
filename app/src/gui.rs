@@ -65,6 +65,10 @@ const ID_AUFN_METRONOM: i32 = 154;
 const ID_QUELLEN: i32 = 155;
 const ID_CHAT: i32 = 156;
 const ID_STIMM: i32 = 157;
+const ID_VIDEO: i32 = 158;
+const ID_VI_QUELLE: i32 = 4200;
+const ID_VI_FPS: i32 = 4201;
+const VIDEO_FPS: [u32; 6] = [5, 10, 15, 20, 25, 30];
 const ID_ST_KANAL: i32 = 4100;
 const ID_MP_MONITOR: i32 = 903;
 const ID_MP_FERN: i32 = 904;
@@ -77,6 +81,7 @@ const ID_CH_EINGABE: i32 = 4001;
 const ID_CH_SENDEN: i32 = 4002;
 // Fenster „Weitere Quellen“: Schalter = QU_ID + i
 const ID_QU_FERTIG: i32 = 3990;
+const ID_QU_EXKLUSIV: i32 = 3991;
 const QU_ID: i32 = 4000;
 // Fenster „Aufnahmen“: Zeile i = AU_ID + 4·i (Download), + 1 (Löschen), + 2 (Anhören), + 3 (für alle)
 const ID_AU_NEU: i32 = 2990;
@@ -909,6 +914,19 @@ struct Anleitung {
     hwnd: HWND,
 }
 
+/// Videofenster: Gegenstelle groß, eigenes Bild klein
+struct VideoFenster {
+    hwnd: HWND,
+    quelle: HWND,
+    fps: HWND,
+    status: HWND,
+    flaeche: RECT,
+    /// Einträge der Quellen-Auswahl als Einstellungswert ("" = aus)
+    quellen: Vec<String>,
+    fern: Option<crate::video::Bild>,
+    fern_t: Option<Instant>,
+}
+
 /// Stimmgerät
 struct StimmFenster {
     hwnd: HWND,
@@ -937,6 +955,7 @@ struct QuellenFenster {
     hwnd: HWND,
     eintraege: Vec<(String, HWND)>,
     alt: String,
+    exklusiv: HWND,
 }
 
 /// Fenster „Aufnahmen“: Liste der Aufnahmen des Raums auf dem Server
@@ -1014,6 +1033,10 @@ struct App {
     ch: Option<ChatFenster>,
     st: Option<StimmFenster>,
     stimm_knopf: HWND,
+    vf: Option<VideoFenster>,
+    video_knopf: HWND,
+    video: Option<crate::video::Sender>,
+    wic: Option<windows::Win32::Graphics::Imaging::IWICImagingFactory>,
     /// Mischpult der Gegenstelle: angezeigt?, ihre Regler (Kopie), Kanalnamen, letzter Stand von ihr,
     /// zuletzt an sie geschickte Änderung (Text, Zeit), letzte eigene Bedienung
     mp_fern: bool,
@@ -1137,6 +1160,7 @@ impl App {
         let _ = anl;
         self.chat_knopf = self.knopf_in(h, "Chat", (628, 14, 108, 30), ID_CHAT, 0, f);
         self.stimm_knopf = self.knopf_in(h, "Stimmgerät", (512, 14, 108, 30), ID_STIMM, 0, f);
+        self.video_knopf = self.knopf_in(h, "Video", (396, 14, 108, 30), ID_VIDEO, 0, f);
 
         // Karte VERBINDUNG
         self.karten.push((self.pr(16, 64, 440, 176), "VERBINDUNG"));
@@ -1579,6 +1603,7 @@ impl App {
             ID_ANLEITUNG if code == BN_CLICKED => self.anleitung_oeffnen(),
             ID_AUFNAHMEN if code == BN_CLICKED => self.aufnahmen_oeffnen(),
             ID_CHAT if code == BN_CLICKED => self.chat_oeffnen(),
+            ID_VIDEO if code == BN_CLICKED => self.video_oeffnen(),
             ID_STIMM if code == BN_CLICKED => {
                 if self.st.is_some() {
                     self.stimm_schliessen();
@@ -1776,6 +1801,7 @@ impl App {
         self.anhoeren_takt();
         self.chat_takt();
         self.mix_abgleich();
+        self.video_takt();
         if self.takt % 2 == 0 {
             self.stimm_takt();
         }
@@ -3510,7 +3536,7 @@ impl App {
         self.felder_lesen();
         let liste = crate::zusatz::auswahl(if self.asio() { "" } else { &self.einst.eingang });
         let gewaehlt = crate::zusatz::aus_text(&self.einst.zusatz);
-        let hoehe = 64 + liste.len() as i32 * 32 + 8 + 104 + 48;
+        let hoehe = 64 + liste.len() as i32 * 32 + 8 + 44 + 104 + 48;
         let stil = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
         let mut r = RECT { left: 0, top: 0, right: self.p(620), bottom: self.p(hoehe) };
         let _ = AdjustWindowRectEx(&mut r, stil, false, WINDOW_EX_STYLE(0));
@@ -3539,6 +3565,9 @@ impl App {
             eintraege.push((k.clone(), h));
         }
         let y = 66 + liste.len() as i32 * 32 + 8;
+        // gut sichtbar: weitere Interfaces exklusiv (ASIO ist ohnehin immer exklusiv)
+        let exklusiv = self.schalter_in(fenster, "Weitere Quellen exklusiv öffnen (geringste Latenz)", (24, y, 572, 28), ID_QU_EXKLUSIV, self.einst.zusatz_exklusiv);
+        let y = y + 44;
         self.label_in(
             fenster,
             "„Windows-Ton“ schickt alles, was andere Programme über Windows abspielen (Sequencer, Browser, Player) – ohne den Ton \
@@ -3553,15 +3582,26 @@ impl App {
         );
         self.knopf_in(fenster, "Fertig", (476, y + 104, 120, 32), ID_QU_FERTIG, K_PRIMAER, self.font_fett);
         let _ = ShowWindow(fenster, SW_SHOW);
-        self.qu = Some(QuellenFenster { hwnd: fenster, eintraege, alt: self.einst.zusatz.clone() });
+        self.qu = Some(QuellenFenster { hwnd: fenster, eintraege, alt: self.einst.zusatz.clone(), exklusiv });
     }
 
     /// Fenster schließen; bei Änderung übernehmen (laufende Verbindung startet neu)
     unsafe fn quellen_schliessen(&mut self) {
         let Some(q) = self.qu.take() else { return };
         let neu: Vec<String> = q.eintraege.iter().filter(|(_, h)| schalter(*h)).map(|(k, _)| k.clone()).collect();
+        let exklusiv = schalter(q.exklusiv);
         let _ = DestroyWindow(q.hwnd);
         let neu = crate::zusatz::zu_text(&neu);
+        if exklusiv != self.einst.zusatz_exklusiv {
+            self.einst.zusatz_exklusiv = exklusiv;
+            self.einst.speichern();
+            if neu == q.alt {
+                if !neu.is_empty() {
+                    self.neu_starten();
+                }
+                return;
+            }
+        }
         if neu == q.alt {
             return;
         }
@@ -3625,6 +3665,174 @@ impl App {
             }
             WM_CLOSE => {
                 self.quellen_schliessen();
+                Some(LRESULT(0))
+            }
+            _ => None,
+        }
+    }
+
+    // ------------------------------------------------------------ Video
+    unsafe fn video_oeffnen(&mut self) {
+        if let Some(vf) = &self.vf {
+            let _ = ShowWindow(vf.hwnd, SW_RESTORE);
+            let _ = SetForegroundWindow(vf.hwnd);
+            return;
+        }
+        let stil = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
+        let mut r = RECT { left: 0, top: 0, right: self.p(800), bottom: self.p(508) };
+        let _ = AdjustWindowRectEx(&mut r, stil, false, WINDOW_EX_STYLE(0));
+        let Ok(fenster) = CreateWindowExW(
+            WS_EX_CONTROLPARENT,
+            w!("JamcenterVideo"),
+            w!("Jamcenter – Video"),
+            stil,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            r.right - r.left,
+            r.bottom - r.top,
+            self.hwnd,
+            HMENU::default(),
+            self.hinst,
+            None,
+        ) else {
+            return;
+        };
+        dunkle_titelleiste(fenster);
+        self.label_in(fenster, "Senden", (16, 21, 56, 20), C_TEXT2, self.font);
+        let quelle = self.auswahl_in(fenster, (74, 16, 300, 0), ID_VI_QUELLE, false);
+        let mut quellen = vec![String::new(), "bildschirm".to_string()];
+        let mut namen = vec!["Aus".to_string(), "Bildschirm".to_string()];
+        for k in crate::video::kameras() {
+            namen.push(format!("Kamera: {k}"));
+            quellen.push(format!("kamera:{k}"));
+        }
+        let wahl = quellen.iter().position(|q| *q == self.einst.video_quelle).unwrap_or(0);
+        Self::eintraege(quelle, &namen, wahl);
+        self.label_in(fenster, "Bilder/s", (388, 21, 60, 20), C_TEXT2, self.font);
+        let fps = self.auswahl_in(fenster, (450, 16, 80, 0), ID_VI_FPS, false);
+        let fps_namen: Vec<String> = VIDEO_FPS.iter().map(|f| f.to_string()).collect();
+        let fps_wahl = VIDEO_FPS.iter().position(|&f| f == self.einst.video_fps).unwrap_or(2);
+        Self::eintraege(fps, &fps_namen, fps_wahl);
+        let status = self.label_in(fenster, "", (544, 14, 240, 34), C_TEXT2, self.font_klein);
+        self.vf = Some(VideoFenster { hwnd: fenster, quelle, fps, status, flaeche: self.pr(16, 58, 768, 432), quellen, fern: None, fern_t: None });
+        let _ = ShowWindow(fenster, SW_SHOW);
+    }
+
+    /// Sender passend zur Einstellung starten/stoppen, empfangene Bilder dekodieren
+    unsafe fn video_takt(&mut self) {
+        let g = self.geteilt.clone();
+        let soll = self.sitzung.is_some() && g.anzeige.partner_da.load(Relaxed) && !self.einst.video_quelle.is_empty();
+        let passt = self.video.as_ref().is_some_and(|v| v.quelle == self.einst.video_quelle && v.fps == self.einst.video_fps);
+        if (!soll || !passt) && self.video.is_some() {
+            if let Some(v) = self.video.take() {
+                v.stoppen();
+            }
+        }
+        if soll && self.video.is_none() {
+            self.video = Some(crate::video::starten(self.einst.video_quelle.clone(), self.einst.video_fps, g.clone()));
+        }
+        let sendet = self.video.is_some();
+        if (art(self.video_knopf) & K_GEWAEHLT != 0) != sendet {
+            art_setzen(self.video_knopf, K_GEWAEHLT, sendet);
+            let _ = InvalidateRect(self.video_knopf, None, false);
+        }
+        if self.vf.is_none() {
+            // geschlossen: nichts dekodieren
+            g.video_rein.lock().unwrap().take();
+            return;
+        }
+        let neu = g.video_rein.lock().unwrap().take();
+        if let Some(jpeg) = neu {
+            if self.wic.is_none() {
+                self.wic = crate::video::fabrik().ok();
+            }
+            if let Some(f) = &self.wic {
+                if let Ok(b) = crate::video::jpeg_dekodieren(f, &jpeg) {
+                    if let Some(vf) = &mut self.vf {
+                        vf.fern = Some(b);
+                        vf.fern_t = Some(Instant::now());
+                    }
+                }
+            }
+        }
+        let status = if self.einst.video_quelle.is_empty() {
+            "Du sendest kein Video.".to_string()
+        } else if !sendet {
+            "Sendet, sobald die Gegenstelle da ist.".to_string()
+        } else {
+            let s = g.video_status.lock().unwrap().clone();
+            if s.is_empty() { "Video startet …".into() } else { s }
+        };
+        let Some(vf) = &self.vf else { return };
+        let (h, st, r) = (vf.hwnd, vf.status, vf.flaeche);
+        self.text_setzen(st, &status);
+        // eigenes Bild ändert sich laufend: alle 80 ms neu zeichnen
+        if self.takt % 2 == 0 {
+            let _ = InvalidateRect(h, Some(&r), false);
+        }
+    }
+
+    unsafe fn video_malen(&self, hdc: HDC) {
+        let Some(vf) = &self.vf else { return };
+        let r = vf.flaeche;
+        let eigen = self.geteilt.video_eigen.lock().unwrap().clone();
+        gepuffert(hdc, &r, |dc| {
+            fuellen(dc, &r, rgb(0, 0, 0));
+            let aktuell = vf.fern_t.is_some_and(|t| t.elapsed() < Duration::from_secs(3));
+            match (&vf.fern, aktuell) {
+                (Some(b), true) => crate::video::zeichnen(dc, b, &r),
+                _ => {
+                    let alt = SelectObject(dc, HGDIOBJ(self.font.0));
+                    let t = if self.sitzung.is_none() { "Nicht verbunden." } else { "Die Gegenstelle sendet kein Video." };
+                    text_zeichnen(dc, t, &RECT { left: r.left, top: r.top + (r.bottom - r.top) / 2 - self.p(10), right: r.right, bottom: r.top + (r.bottom - r.top) / 2 + self.p(12) }, C_TEXT2, DT_CENTER | DT_SINGLELINE);
+                    SelectObject(dc, alt);
+                }
+            }
+            // eigenes Bild klein unten rechts
+            if let Some(b) = &eigen {
+                if self.video.is_some() {
+                    let w = self.p(208);
+                    let h = (w as f32 * b.h as f32 / b.w.max(1) as f32) as i32;
+                    let k = RECT { left: r.right - w - self.p(12), top: r.bottom - h - self.p(12), right: r.right - self.p(12), bottom: r.bottom - self.p(12) };
+                    fuellen(dc, &RECT { left: k.left - 1, top: k.top - 1, right: k.right + 1, bottom: k.bottom + 1 }, C_RAND);
+                    crate::video::zeichnen(dc, b, &k);
+                }
+            }
+        });
+    }
+
+    unsafe fn video_nachricht(&mut self, msg: u32, wp: WPARAM) -> Option<LRESULT> {
+        let fenster = self.vf.as_ref()?.hwnd;
+        match msg {
+            WM_COMMAND => {
+                let id = (wp.0 & 0xFFFF) as i32;
+                let code = ((wp.0 >> 16) & 0xFFFF) as u32;
+                if code == CBN_SELCHANGE {
+                    let vf = self.vf.as_ref()?;
+                    if id == ID_VI_QUELLE {
+                        let k = SendMessageW(vf.quelle, CB_GETCURSEL, WPARAM(0), LPARAM(0)).0.max(0) as usize;
+                        self.einst.video_quelle = vf.quellen.get(k).cloned().unwrap_or_default();
+                        self.einst.speichern();
+                    } else if id == ID_VI_FPS {
+                        let k = SendMessageW(vf.fps, CB_GETCURSEL, WPARAM(0), LPARAM(0)).0.max(0) as usize;
+                        self.einst.video_fps = VIDEO_FPS.get(k).copied().unwrap_or(15);
+                        self.einst.speichern();
+                    }
+                }
+                Some(LRESULT(0))
+            }
+            WM_PAINT => {
+                let mut ps = PAINTSTRUCT::default();
+                let hdc = BeginPaint(fenster, &mut ps);
+                fuellen(hdc, &ps.rcPaint, C_KARTE);
+                self.video_malen(hdc);
+                let _ = EndPaint(fenster, &ps);
+                Some(LRESULT(0))
+            }
+            WM_ERASEBKGND => Some(LRESULT(1)),
+            WM_CLOSE => {
+                let _ = DestroyWindow(fenster);
+                self.vf = None;
                 Some(LRESULT(0))
             }
             _ => None,
@@ -4289,6 +4497,8 @@ extern "system" fn fensterfunktion(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 app.chat_nachricht(msg, wp, lp)
             } else if app.st.as_ref().is_some_and(|m| m.hwnd == hwnd) {
                 app.stimm_nachricht(msg, wp)
+            } else if app.vf.as_ref().is_some_and(|m| m.hwnd == hwnd) {
+                app.video_nachricht(msg, wp)
             } else {
                 None
             }
@@ -4330,6 +4540,7 @@ pub fn ausfuehren() {
         RegisterClassExW(&WNDCLASSEXW { lpszClassName: w!("JamcenterQuellen"), ..wc });
         RegisterClassExW(&WNDCLASSEXW { lpszClassName: w!("JamcenterChat"), ..wc });
         RegisterClassExW(&WNDCLASSEXW { lpszClassName: w!("JamcenterStimmen"), ..wc });
+        RegisterClassExW(&WNDCLASSEXW { lpszClassName: w!("JamcenterVideo"), ..wc });
         let dpi = GetDpiForSystem().max(96);
         let s = dpi as f32 / 96.0;
         SKALA.store(s.to_bits(), Relaxed);
@@ -4409,6 +4620,10 @@ pub fn ausfuehren() {
             ch: None,
             st: None,
             stimm_knopf: HWND::default(),
+            vf: None,
+            video_knopf: HWND::default(),
+            video: None,
+            wic: None,
             mp_fern: false,
             fern: Arc::new(Geteilt::neu()),
             fern_namen: Vec::new(),

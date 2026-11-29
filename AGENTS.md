@@ -94,6 +94,14 @@ Einstellungen `%APPDATA%\Jamcenter\` (`einstellungen.txt`, Passwort per DPAPI; a
   **Mischpult der Gegenstelle** (Knopf „Gegenstelle →“): beide melden alle 0,3 s bei Änderung bzw. alle 3 s ihren Mix-Text samt Kanalnamen
   (`T_MIX` Art 0, in Teilen ≤ 1000 Bytes, E2E), Bedienung des Fern-Mischpults geht als Art 1 zurück und wird dort sofort übernommen
   (`mix_abgleich()`, Kopie der Fern-Regler in `App.fern`, Mischpult/Effekte lesen über `mp_g()`).
+- **Video** (1.9.0, 2026-11-29, `app/src/video.rs`, Knopf „Video“ im Kopf): Quelle Webcam (Media Foundation Source Reader, RGB32 über
+  `MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING`) oder Bildschirm (GDI StretchBlt), Bilder/s 5–30 (`video_quelle`/`video_fps` in den Einstellungen),
+  JPEG über WIC. Eigener Thread „video“ (normale Priorität), Netz-Thread verschickt `T_VIDEO`-Teile ≤ 1100 Bytes gleichmäßig per Guthaben
+  (Bitrate +30 %, höchstens 4 KB am Stück, `video_senden()`) – keine Schübe vor dem Ton. Automatik (`Automatik`, mit dem Nutzer so abgesprochen):
+  Start 500 kbit/s, max. 1000, bei Verlust > 0,5 % oder Puffer der Gegenstelle > Minimum + 3 ms ×0,6 (min. 120), sonst alle 4 s +15 %; ist auch
+  das Minimum zu viel, 15 s Pause. Qualität/Breite folgen der Bildgröße. Sendet nur mit Gegenstelle; Fenster zu = nichts dekodieren.
+  Prüfen: `jamcenter --video kamera|bildschirm [sek]` (speichert %TEMP%\jamcenter_video.jpg). Weitere Quellen haben eigenen Exklusiv-Schalter
+  (`zusatz_exklusiv`; ASIO ist immer exklusiv, dort fehlt der Hauptschalter).
 - Testen hier am PC: frisch gebaute exe bekommen keine UDP-Antworten (auch nicht localhost), bis jemand die Windows-Firewall-Abfrage
   „Zugriff zulassen“ bestätigt – Netztests also nur nach Freigabe durch den Nutzer.
 - Stolperstein (2026-11-27): `DrawTextW` nie mit leerem Text aufrufen (leerer Vec = ungültiger Zeiger → seltener Absturz 0xC000041D in USER32).

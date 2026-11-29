@@ -3,6 +3,7 @@
 
 mod abspielen;
 mod stimmen;
+mod video;
 mod analyse;
 mod aufnahmen;
 mod anleitung;
@@ -41,6 +42,8 @@ fn main() {
         // --takt <Eingangs-ID> [exklusiv 0/1] [sek]: tatsächlich gelieferte Frames je Sekunde messen
         // --anhoeren <server> <raum> <datei> [passwort]: Aufnahme vom Server abspielen (Pegel je Sekunde)
         Some("--anhoeren") => abspielen::probe(&args[2..]),
+        // --video [kamera|bildschirm] [sek]: Aufnahme und JPEG prüfen
+        Some("--video") => video::probe(&args[2..]),
         // --hochladen <server> <raum> <datei> [passwort]: Spur hochladen
         Some("--hochladen") => abspielen::hochladen_probe(&args[2..]),
         Some("--takt") => audio::takt_messen(args.get(2).map(|s| s.as_str()).unwrap_or(""), args.get(3).is_some_and(|s| s == "1"), args.get(4).and_then(|s| s.parse().ok()).unwrap_or(5)),

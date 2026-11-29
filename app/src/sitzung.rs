@@ -50,7 +50,7 @@ pub fn starten(e: &Einstellungen, g: Arc<Geteilt>) -> Result<Sitzung, String> {
     *g.zusatz_namen.lock().unwrap() = crate::zusatz::kanal_namen(&quellen);
     let mut leser = Vec::new();
     for q in &quellen {
-        match crate::zusatz::starten(q, g.clone(), e.exklusiv) {
+        match crate::zusatz::starten(q, g.clone(), e.zusatz_exklusiv) {
             Ok((t, l)) => {
                 threads.push(t);
                 leser.push(l);

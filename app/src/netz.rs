@@ -492,6 +492,13 @@ struct Netz {
     /// Mischpult-Nachrichten: eigene Fassung, Teile der empfangenen ((Art, Fassung) -> Teile)
     mix_fassung: u32,
     mix_teile: Option<((u8, u32), Vec<Option<Vec<u8>>>)>,
+    /// Video: Bild im Versand (Nummer, Daten, nächster Teil), Sendeguthaben (Bytes), letzter Takt,
+    /// Teile des Bildes im Empfang (Nummer, Teile)
+    video_bild: Option<(u32, Vec<u8>, usize)>,
+    video_nr: u32,
+    video_guthaben: f64,
+    video_t: Instant,
+    video_empf: Option<(u32, Vec<Option<Vec<u8>>>)>,
 }
 
 fn ms_seit(t: Option<Instant>) -> f32 {
@@ -720,7 +727,7 @@ impl Netz {
                     self.stand(st);
                 }
             }
-            T_AUDIO | T_PING | T_MIX => {
+            T_AUDIO | T_PING | T_MIX | T_VIDEO => {
                 if sitzung == self.d.krypto.sitzung {
                     return;
                 }
@@ -747,6 +754,9 @@ impl Netz {
                 } else if typ == T_MIX {
                     let k = inhalt.to_vec();
                     self.mix_empfangen(&k);
+                } else if typ == T_VIDEO {
+                    let k = inhalt.to_vec();
+                    self.video_empfangen(&k);
                 } else {
                     self.ping(inhalt, von, direkt);
                 }
@@ -775,6 +785,78 @@ impl Netz {
                 krypto.versiegeln(T_MIX, &self.klar, &mut self.raus);
                 self.senden(ziel);
             }
+        }
+    }
+
+    /// Videobild gleichmäßig verteilt senden: Guthaben wächst mit der Bitrate (+30 %), höchstens 4 KB
+    /// auf einmal – so entstehen keine Paketschübe, die den Ton im Router aufhalten
+    fn video_senden(&mut self) {
+        let g = self.d.geteilt.clone();
+        let jetzt = Instant::now();
+        let dt = jetzt.duration_since(self.video_t).as_secs_f64().min(0.1);
+        self.video_t = jetzt;
+        let kbit = g.video_kbit.get() as f64;
+        if kbit <= 0.0 {
+            self.video_bild = None;
+            self.video_guthaben = 0.0;
+            return;
+        }
+        self.video_guthaben = (self.video_guthaben + kbit * 1000.0 / 8.0 * 1.3 * dt).min(4000.0);
+        if self.video_bild.is_none() {
+            if let Some(b) = g.video_raus.lock().unwrap().take() {
+                self.video_nr = self.video_nr.wrapping_add(1);
+                self.video_bild = Some((self.video_nr, b, 0));
+            }
+        }
+        let Some(ziel) = ziel_dekodieren(g.ziel.load(Relaxed)) else {
+            self.video_bild = None;
+            return;
+        };
+        while let Some((nr, daten, teil)) = self.video_bild.take() {
+            let teile = daten.len().div_ceil(1100).max(1);
+            if teil >= teile {
+                break;
+            }
+            let von = teil * 1100;
+            let stueck = &daten[von..(von + 1100).min(daten.len())];
+            if self.video_guthaben < stueck.len() as f64 {
+                self.video_bild = Some((nr, daten, teil));
+                break;
+            }
+            self.video_guthaben -= stueck.len() as f64;
+            self.klar.clear();
+            self.klar.extend_from_slice(&nr.to_le_bytes());
+            self.klar.extend_from_slice(&(teil as u16).to_le_bytes());
+            self.klar.extend_from_slice(&(teile as u16).to_le_bytes());
+            self.klar.extend_from_slice(stueck);
+            let krypto = self.d.krypto.clone();
+            krypto.versiegeln(T_VIDEO, &self.klar, &mut self.raus);
+            self.senden(ziel);
+            if teil + 1 < teile {
+                self.video_bild = Some((nr, daten, teil + 1));
+            }
+        }
+    }
+
+    fn video_empfangen(&mut self, k: &[u8]) {
+        let mut l = Leser::neu(k, 0);
+        let (Some(nr), Some(teil), Some(teile)) = (l.u32(), l.u16(), l.u16()) else { return };
+        if teile == 0 || teil >= teile || teile > 64 {
+            return;
+        }
+        match &self.video_empf {
+            // älteres Bild: verwerfen
+            Some((alt, _)) if nr.wrapping_sub(*alt) > 0x8000_0000 => return,
+            Some((alt, v)) if *alt == nr && v.len() == teile as usize => {}
+            _ => self.video_empf = Some((nr, vec![None; teile as usize])),
+        }
+        let Some((_, v)) = self.video_empf.as_mut() else { return };
+        v[teil as usize] = Some(l.rest().to_vec());
+        if v.iter().all(|t| t.is_some()) {
+            let bild: Vec<u8> = v.iter().flat_map(|t| t.clone().unwrap_or_default()).collect();
+            *self.d.geteilt.video_rein.lock().unwrap() = Some(bild);
+            // Nummer merken, Teile freigeben (Nachzügler desselben Bildes nicht neu sammeln)
+            self.video_empf = Some((nr, Vec::new()));
         }
     }
 
@@ -1062,6 +1144,7 @@ impl Netz {
         g.server_ziel.store(ziel_kodieren(self.server), Relaxed);
         self.chat_senden(jetzt);
         self.mix_senden();
+        self.video_senden();
 
         // Pings: über den Server und direkt (Lochstanzen)
         let direkt_ok = ms_seit(self.direkt_zuletzt) < 1200.0;
@@ -1221,6 +1304,11 @@ pub fn laufen(d: NetzDaten, empfang: Empfang) {
         geheim: 0,
         mix_fassung: 0,
         mix_teile: None,
+        video_bild: None,
+        video_nr: 0,
+        video_guthaben: 0.0,
+        video_t: jetzt,
+        video_empf: None,
     };
     let mut buf = [0u8; 2048];
     while !n.d.geteilt.stop.load(Relaxed) {

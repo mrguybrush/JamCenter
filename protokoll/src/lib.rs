@@ -48,6 +48,8 @@ pub const T_AUDIO: u8 = 0x10;
 pub const T_PING: u8 = 0x11;
 /// App -> App: Mischpult-Stand (Art 0) bzw. Mischpult-Änderung der Gegenstelle (Art 1), in Teilen
 pub const T_MIX: u8 = 0x13;
+/// App -> App: Videobild (JPEG) in Teilen: Bildnummer u32, Teil u16, Teile u16, Daten
+pub const T_VIDEO: u8 = 0x14;
 
 pub const STATUS_OK: u8 = 0;
 pub const STATUS_VOLL: u8 = 1;
