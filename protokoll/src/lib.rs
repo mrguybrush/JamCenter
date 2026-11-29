@@ -57,8 +57,8 @@ pub const STATUS_OK: u8 = 0;
 pub const STATUS_VOLL: u8 = 1;
 pub const STATUS_VERALTET: u8 = 2;
 
-/// Höchstzahl Teilnehmer je Raum (vorerst nur 1:1).
-pub const MAX_TEILNEHMER: usize = 2;
+/// Höchstzahl Teilnehmer je Raum (jede App spielt bis zu 7 Gegenstellen über eigene Puffer).
+pub const MAX_TEILNEHMER: usize = 8;
 pub const MAX_PAKET: usize = 1400;
 pub const MAX_NAME: usize = 40;
 /// Ports, auf denen der Server lauscht. 3478 ist der STUN/Teams-Port (auch in gesperrten

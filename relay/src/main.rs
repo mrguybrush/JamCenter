@@ -27,8 +27,9 @@ const MAX_RAEUME: usize = 500;
 const METRONOM_VORGABE: Metronom = Metronom { an: false, bpm: 100.0, takt: 4, start_us: 0, stand: 0 };
 /// so viele Räume darf eine IP-Adresse gleichzeitig belegen
 const MAX_RAEUME_JE_IP: usize = 8;
-/// so viele Pakete je Sekunde nimmt ein Socket von einer IP-Adresse an (Ton ≈ 400–800/s)
-const MAX_PAKETE_JE_IP: u32 = 4000;
+/// so viele Pakete je Sekunde nimmt ein Socket von einer IP-Adresse an (Ton ≈ 400–800/s je App;
+/// mehrere Teilnehmer hinter einem Router teilen sich die Adresse)
+const MAX_PAKETE_JE_IP: u32 = 8000;
 /// Chat-Verlauf eines leeren Raums so lange aufheben
 const CHAT_AUFHEBEN: Duration = Duration::from_secs(12 * 3600);
 

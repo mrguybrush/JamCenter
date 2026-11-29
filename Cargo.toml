@@ -3,7 +3,7 @@ members = ["protokoll", "relay", "app"]
 resolver = "2"
 
 [workspace.package]
-version = "1.10.2"
+version = "1.11.0"
 edition = "2021"
 
 [profile.release]

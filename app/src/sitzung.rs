@@ -42,7 +42,8 @@ pub fn starten(e: &Einstellungen, g: Arc<Geteilt>) -> Result<Sitzung, String> {
     let sock = Arc::new(UdpSocket::bind("0.0.0.0:0").map_err(|x| format!("Netzwerk: {x}"))?);
     let sitzung = zufall_u64();
     let krypto = Krypto::neu(&netz::schluessel(&e.raum, &e.passwort), sitzung);
-    let (prod, cons) = rtrb::RingBuffer::new(RING);
+    // je Gegenstelle ein Ring (Platz = Index)
+    let (prods, mut cons): (Vec<_>, Vec<_>) = (0..crate::gemeinsam::MAX_GEGEN).map(|_| rtrb::RingBuffer::new(RING)).unzip();
     let mut threads = Vec::new();
 
     // weitere Tonquellen (Windows-Ton, Loopback, zweite Soundkarte)
@@ -73,7 +74,7 @@ pub fn starten(e: &Einstellungen, g: Arc<Geteilt>) -> Result<Sitzung, String> {
     threads.push(
         thread::Builder::new()
             .name("netz".into())
-            .spawn(move || netz::laufen(d, Empfang::neu(prod, gn)))
+            .spawn(move || netz::laufen(d, prods.into_iter().enumerate().map(|(k, p)| Empfang::neu(p, gn.clone(), k)).collect()))
             .map_err(|x| x.to_string())?,
     );
 
@@ -86,7 +87,7 @@ pub fn starten(e: &Einstellungen, g: Arc<Geteilt>) -> Result<Sitzung, String> {
         let auftrag = asio::Auftrag { treiber: info, eingang: e.asio_eingang, ausgang: e.asio_ausgang, block: e.asio_block };
         let mut sender = Sender::neu(sock, krypto, g.clone(), 48_000);
         sender.zusatz_setzen(leser);
-        let wiedergabe = Wiedergabe::neu(cons, 48_000, g.clone());
+        let wiedergabe = Wiedergabe::neu(std::mem::take(&mut cons), 48_000, g.clone());
         let ga = g.clone();
         threads.push(
             thread::Builder::new()
@@ -108,7 +109,7 @@ pub fn starten(e: &Einstellungen, g: Arc<Geteilt>) -> Result<Sitzung, String> {
                     Ok(s) => {
                         gw.anzeige.aus_latenz_ms.set(s.latenz_ms);
                         *gw.anzeige.aus_info.lock().unwrap() = format!("{}: {}", s.name, s.beschreibung);
-                        let mut w = Wiedergabe::neu(cons, s.format.rate, gw.clone());
+                        let mut w = Wiedergabe::neu(std::mem::take(&mut cons), s.format.rate, gw.clone());
                         if let Err(x) = s.wiedergabe_laufen(&gw.stop, |b| w.fuellen(b)) {
                             gw.fehler(format!("Lautsprecher: {x}"));
                         }
@@ -157,6 +158,8 @@ impl Sitzung {
         for t in self.threads {
             let _ = t.join();
         }
-        self.geteilt.ziel.store(0, Relaxed);
+        for z in &self.geteilt.ziele {
+            z.store(0, Relaxed);
+        }
     }
 }

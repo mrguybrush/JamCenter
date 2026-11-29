@@ -6,7 +6,7 @@
 //! langsamer ist, gehen die Audiopakete direkt – sonst über den Server.
 
 use crate::analyse::{Ergebnis, Spektrum, Waechter};
-use crate::gemeinsam::{db_zu_faktor, uhr_us, Geteilt, MAX_KANAELE};
+use crate::gemeinsam::{db_zu_faktor, uhr_us, Geteilt, MAX_GEGEN, MAX_KANAELE};
 use crate::mischer::Mischer;
 use crate::puffer::Empfang;
 use chacha20poly1305::aead::AeadInPlace;
@@ -253,10 +253,19 @@ impl Sender {
             });
         }
         self.aufnahme_senden(n, stereo);
-        let Some(ziel) = ziel_dekodieren(g.ziel.load(Relaxed)) else {
+        // Ziele: direkt zu Gegenstellen und/oder einmal zum Server (der verteilt an alle)
+        let mut ziele = [None; MAX_GEGEN + 1];
+        let mut anzahl = 0;
+        for z in &g.ziele {
+            if let Some(a) = ziel_dekodieren(z.load(Relaxed)) {
+                ziele[anzahl] = Some(a);
+                anzahl += 1;
+            }
+        }
+        if anzahl == 0 {
             self.vorher.clear();
             return;
-        };
+        }
         if n == 0 {
             return;
         }
@@ -297,7 +306,9 @@ impl Sender {
                 }
             }
             self.krypto.versiegeln(T_AUDIO, &self.klar, &mut self.paket);
-            let _ = self.sock.send_to(&self.paket, ziel);
+            for z in ziele.iter().take(anzahl).flatten() {
+                let _ = self.sock.send_to(&self.paket, z);
+            }
             std::mem::swap(&mut self.vorher, &mut self.aktuell);
             self.vorher_kanaele = kanaele;
             self.seq = self.seq.wrapping_add(1);
@@ -435,9 +446,38 @@ impl Drop for Qos {
     }
 }
 
+/// Eine Gegenstelle im Raum: Empfangsplatz, Direktweg, Laufzeiten, Statistik
+struct Gegen {
+    sitzung: u64,
+    name: String,
+    oeffentlich: Option<SocketAddr>,
+    lokal: Vec<SocketAddr>,
+    /// Platz im Empfang/in der Wiedergabe
+    slot: usize,
+    /// vom Server zuletzt gemeldet
+    im_raum: bool,
+    wiederholschutz: Wiederholschutz,
+    direkt: Option<SocketAddr>,
+    direkt_zuletzt: Option<Instant>,
+    lochstanzen_seit: Instant,
+    extra_kandidaten: Vec<SocketAddr>,
+    rtt_direkt: f32,
+    rtt_relay: f32,
+    weg: u8,
+    t_ping_direkt: Instant,
+    alt_empfangen: u64,
+    alt_verloren: u64,
+    verlust: f32,
+    audio_zuletzt: Option<Instant>,
+    /// Statistik der Gegenstelle: Puffer, Ausgabe-/Eingabelatenz, Verlust
+    stat: [f32; 4],
+}
+
 struct Netz {
     d: NetzDaten,
-    empfang: Empfang,
+    /// ein Empfangsplatz je möglicher Gegenstelle
+    empfang: Vec<Empfang>,
+    gegen: Vec<Gegen>,
     start: Instant,
     kandidaten: Vec<SocketAddr>,
     dns_naechster: Instant,
@@ -447,26 +487,10 @@ struct Netz {
     keks: u64,
     lokal: Vec<SocketAddr>,
     raum_voll: bool,
-    partner: Option<Teilnehmer>,
-    akt_sitzung: Option<u64>,
-    wiederholschutz: Wiederholschutz,
-    direkt: Option<SocketAddr>,
-    direkt_zuletzt: Option<Instant>,
-    lochstanzen_seit: Instant,
-    extra_kandidaten: Vec<SocketAddr>,
-    rtt_direkt: f32,
-    rtt_relay: f32,
-    weg: u8,
     t_hallo: Instant,
     t_ping_relay: Instant,
-    t_ping_direkt: Instant,
     t_status: Instant,
     t_statistik: Instant,
-    alt_empfangen: u64,
-    alt_verloren: u64,
-    krypto_fehler: u32,
-    krypto_ok: Option<Instant>,
-    audio_zuletzt: Option<Instant>,
     spektrum: Spektrum,
     waechter: Waechter,
     proben: Vec<f32>,
@@ -491,14 +515,17 @@ struct Netz {
     geheim: u64,
     /// Mischpult-Nachrichten: eigene Fassung, Teile der empfangenen ((Art, Fassung) -> Teile)
     mix_fassung: u32,
-    mix_teile: Option<((u8, u32), Vec<Option<Vec<u8>>>)>,
+    /// je Absender: (Art, Fassung) -> Teile
+    mix_teile: std::collections::HashMap<u64, ((u8, u32), Vec<Option<Vec<u8>>>)>,
     /// Video: Bild im Versand (Nummer, Daten, nächster Teil), Sendeguthaben (Bytes), letzter Takt,
     /// Teile des Bildes im Empfang (Nummer, Teile)
     video_bild: Option<(u32, Vec<u8>, usize)>,
     video_nr: u32,
     video_guthaben: f64,
     video_t: Instant,
-    video_empf: Option<(u32, Vec<Option<Vec<u8>>>)>,
+    video_empf: Option<(u64, u32, Vec<Option<Vec<u8>>>)>,
+    /// letztes Bild vom gewählten Absender (automatische Wahl gibt nach 5 s Ruhe frei)
+    video_von_t: Option<Instant>,
     /// letztes vollständig empfangenes Bild, letzte Bitte um ein Schlüsselbild
     video_fertig: u32,
     video_bitte: Option<Instant>,
@@ -563,7 +590,8 @@ impl Netz {
         self.t_hallo = Instant::now();
     }
 
-    fn statistik_inhalt(&self, art: u8, weg: u8, t_us: u64) -> Vec<u8> {
+    /// Ping-Inhalt; `an` = Sitzung, für die eine Antwort bestimmt ist (über den Server geht sie an alle)
+    fn statistik_inhalt(&self, art: u8, weg: u8, t_us: u64, an: u64) -> Vec<u8> {
         let a = &self.d.geteilt.anzeige;
         let mut k = Vec::with_capacity(32);
         k.push(art);
@@ -574,29 +602,65 @@ impl Netz {
             k.extend_from_slice(&v.to_le_bytes());
         }
         k.push(self.d.geteilt.regler.stumm.load(Relaxed) as u8);
+        k.extend_from_slice(&an.to_le_bytes());
         k
     }
 
     fn ping_senden(&mut self, an: SocketAddr, direkt: bool) {
         let t = self.start.elapsed().as_micros() as u64;
-        self.klar = self.statistik_inhalt(0, direkt as u8, t);
+        self.klar = self.statistik_inhalt(0, direkt as u8, t, 0);
         self.d.krypto.versiegeln(T_PING, &self.klar, &mut self.raus);
         self.senden(an);
     }
 
-    fn partner_wechsel(&mut self, sitzung: u64) {
-        self.akt_sitzung = Some(sitzung);
-        self.wiederholschutz = Wiederholschutz::neu();
-        self.empfang.zuruecksetzen();
-        self.direkt = None;
-        self.direkt_zuletzt = None;
-        self.extra_kandidaten.clear();
-        self.rtt_direkt = -1.0;
-        self.rtt_relay = -1.0;
-        self.krypto_fehler = 0;
-        self.krypto_ok = None;
-        self.audio_zuletzt = None;
-        self.lochstanzen_seit = Instant::now();
+    fn gegen_index(&self, sitzung: u64) -> Option<usize> {
+        self.gegen.iter().position(|g| g.sitzung == sitzung)
+    }
+
+    /// Neue Gegenstelle auf einen freien Platz; None = Raum (bei uns) voll
+    fn gegen_neu(&mut self, sitzung: u64) -> Option<usize> {
+        let slot = (0..MAX_GEGEN).find(|k| !self.gegen.iter().any(|g| g.slot == *k))?;
+        self.empfang[slot].freigeben();
+        let jetzt = Instant::now();
+        self.gegen.push(Gegen {
+            sitzung,
+            name: String::new(),
+            oeffentlich: None,
+            lokal: Vec::new(),
+            slot,
+            im_raum: false,
+            wiederholschutz: Wiederholschutz::neu(),
+            direkt: None,
+            direkt_zuletzt: None,
+            lochstanzen_seit: jetzt,
+            extra_kandidaten: Vec::new(),
+            rtt_direkt: -1.0,
+            rtt_relay: -1.0,
+            weg: 0,
+            t_ping_direkt: jetzt - Duration::from_secs(10),
+            alt_empfangen: 0,
+            alt_verloren: 0,
+            verlust: 0.0,
+            audio_zuletzt: None,
+            stat: [-1.0, -1.0, -1.0, 0.0],
+        });
+        self.teilnehmer_melden();
+        Some(self.gegen.len() - 1)
+    }
+
+    fn gegen_weg(&mut self, i: usize) {
+        let g = self.gegen.remove(i);
+        self.empfang[g.slot].freigeben();
+        self.teilnehmer_melden();
+    }
+
+    /// Namen/Anwesenheit für die Oberfläche
+    fn teilnehmer_melden(&self) {
+        let g = &self.d.geteilt;
+        let liste: Vec<(u64, String)> = self.gegen.iter().map(|x| (x.sitzung, if x.name.is_empty() { "…".into() } else { x.name.clone() })).collect();
+        *g.anzeige.partner.lock().unwrap() = liste.iter().map(|x| x.1.clone()).collect::<Vec<_>>().join(", ");
+        g.anzeige.partner_da.store(!liste.is_empty(), Relaxed);
+        *g.teilnehmer.lock().unwrap() = liste;
     }
 
     fn stand(&mut self, st: Stand) {
@@ -665,11 +729,12 @@ impl Netz {
                 self.chat_holen(false);
             }
         }
-        let a = &self.d.geteilt.anzeige;
         match st.status {
             STATUS_VOLL => {
                 self.raum_voll = true;
-                self.partner = None;
+                while !self.gegen.is_empty() {
+                    self.gegen_weg(0);
+                }
                 return;
             }
             STATUS_VERALTET => {
@@ -678,26 +743,32 @@ impl Netz {
             }
             _ => self.raum_voll = false,
         }
-        match st.andere.into_iter().next() {
-            Some(n) => {
-                *a.partner.lock().unwrap() = n.name.clone();
-                a.partner_da.store(true, Relaxed);
-                let neu = self.akt_sitzung != Some(n.sitzung);
-                self.partner = Some(n.clone());
-                if neu {
-                    self.partner_wechsel(n.sitzung);
-                }
-            }
-            None => {
-                // Gegenstelle hat den Raum verlassen (direkter Weg darf noch kurz weiterlaufen)
-                if self.partner.is_some() && ms_seit(self.direkt_zuletzt) > 1500.0 {
-                    self.akt_sitzung = None;
-                    self.direkt = None;
-                    a.partner_da.store(false, Relaxed);
-                }
-                self.partner = None;
+        for x in &mut self.gegen {
+            x.im_raum = false;
+        }
+        for t in st.andere {
+            let i = match self.gegen_index(t.sitzung) {
+                Some(i) => Some(i),
+                None => self.gegen_neu(t.sitzung),
+            };
+            if let Some(i) = i {
+                let x = &mut self.gegen[i];
+                x.name = t.name;
+                x.oeffentlich = Some(t.oeffentlich);
+                x.lokal = t.lokal;
+                x.im_raum = true;
             }
         }
+        // Gegenstellen, die der Server nicht mehr kennt (direkter Weg darf noch kurz weiterlaufen)
+        let mut i = 0;
+        while i < self.gegen.len() {
+            if !self.gegen[i].im_raum && ms_seit(self.gegen[i].direkt_zuletzt) > 1500.0 {
+                self.gegen_weg(i);
+            } else {
+                i += 1;
+            }
+        }
+        self.teilnehmer_melden();
     }
 
     fn empfangen(&mut self, buf: &mut [u8], von: SocketAddr) {
@@ -735,37 +806,30 @@ impl Netz {
                     return;
                 }
                 let krypto = self.d.krypto.clone();
-                let Some((s, z, inhalt)) = krypto.oeffnen(buf) else {
-                    if self.partner.as_ref().map(|p| p.sitzung) == Some(sitzung) {
-                        self.krypto_fehler += 1;
-                    }
-                    return;
-                };
-                if self.akt_sitzung != Some(s) {
-                    // gültiger Schlüssel = gehört zum Raum (z. B. Neustart der Gegenstelle)
-                    self.partner_wechsel(s);
-                    self.d.geteilt.anzeige.partner_da.store(true, Relaxed);
-                }
-                if !self.wiederholschutz.pruefen(z) {
+                let Some((s, z, inhalt)) = krypto.oeffnen(buf) else { return };
+                // gültiger Schlüssel = gehört zum Raum (auch bevor der Server sie meldet)
+                let Some(i) = self.gegen_index(s).or_else(|| self.gegen_neu(s)) else { return };
+                if !self.gegen[i].wiederholschutz.pruefen(z) {
                     return;
                 }
-                self.krypto_fehler = 0;
-                self.krypto_ok = Some(Instant::now());
                 let direkt = !vom_server;
                 if typ == T_AUDIO {
-                    self.audio(inhalt);
+                    self.audio(i, inhalt);
                 } else if typ == T_MIX {
                     let k = inhalt.to_vec();
-                    self.mix_empfangen(&k);
+                    self.mix_empfangen(s, &k);
                 } else if typ == T_VIDEO {
                     let k = inhalt.to_vec();
-                    self.video_empfangen(&k);
+                    self.video_empfangen(s, &k);
                 } else if typ == T_VIDEO_STEUER {
-                    if inhalt.first() == Some(&1) {
+                    // [1, Ziel-Sitzung] – nur, wenn wir gemeint sind
+                    let fuer_uns = inhalt.len() < 9 || u64::from_le_bytes(inhalt[1..9].try_into().unwrap_or_default()) == self.d.krypto.sitzung;
+                    if inhalt.first() == Some(&1) && fuer_uns {
                         self.d.geteilt.video_key.store(true, Relaxed);
                     }
                 } else {
-                    self.ping(inhalt, von, direkt);
+                    let k = inhalt.to_vec();
+                    self.ping(i, &k, von, direkt);
                 }
             }
             _ => {}
@@ -776,7 +840,8 @@ impl Netz {
     fn mix_senden(&mut self) {
         let g = self.d.geteilt.clone();
         let liste: Vec<(u8, String)> = std::mem::take(&mut *g.mix_raus.lock().unwrap());
-        let Some(ziel) = ziel_dekodieren(g.ziel.load(Relaxed)) else { return };
+        // über den Server: der verteilt an alle im Raum (eine Kopie hochladen)
+        let Some(ziel) = self.server else { return };
         for (art, text) in liste {
             self.mix_fassung = self.mix_fassung.wrapping_add(1);
             let daten = text.as_bytes();
@@ -816,7 +881,7 @@ impl Netz {
                 self.video_bild = Some((self.video_nr, b, 0));
             }
         }
-        let Some(ziel) = ziel_dekodieren(g.ziel.load(Relaxed)) else {
+        let Some(ziel) = self.server.filter(|_| !self.gegen.is_empty()) else {
             self.video_bild = None;
             return;
         };
@@ -825,7 +890,9 @@ impl Netz {
             g.video_key_anfordern.store(false, Relaxed);
             self.video_bitte = Some(Instant::now());
             let krypto = self.d.krypto.clone();
-            krypto.versiegeln(T_VIDEO_STEUER, &[1], &mut self.raus);
+            let mut k = vec![1u8];
+            k.extend_from_slice(&g.video_von.load(Relaxed).to_le_bytes());
+            krypto.versiegeln(T_VIDEO_STEUER, &k, &mut self.raus);
             self.senden(ziel);
         }
         while let Some((nr, daten, teil)) = self.video_bild.take() {
@@ -854,7 +921,23 @@ impl Netz {
         }
     }
 
-    fn video_empfangen(&mut self, k: &[u8]) {
+    fn video_empfangen(&mut self, von: u64, k: &[u8]) {
+        // nur die gewählte Gegenstelle (automatisch: die erste, die sendet; nach 5 s Ruhe die nächste)
+        let g = self.d.geteilt.clone();
+        let wahl = g.video_wahl.load(Relaxed);
+        let aktuell = g.video_von.load(Relaxed);
+        let frei = aktuell == 0 || (wahl == 0 && self.video_von_t.is_none_or(|t| t.elapsed() > Duration::from_secs(5)));
+        let soll = if wahl != 0 { wahl } else if frei { von } else { aktuell };
+        if soll != von {
+            return;
+        }
+        if aktuell != von {
+            g.video_von.store(von, Relaxed);
+            self.video_empf = None;
+            self.video_fertig = 0;
+            g.video_rein.lock().unwrap().push(vec![b'L']);
+        }
+        self.video_von_t = Some(Instant::now());
         let mut l = Leser::neu(k, 0);
         let (Some(nr), Some(teil), Some(teile)) = (l.u32(), l.u16(), l.u16()) else { return };
         if teile == 0 || teil >= teile || teile > 1024 {
@@ -862,19 +945,19 @@ impl Netz {
         }
         match &self.video_empf {
             // älteres Bild: verwerfen
-            Some((alt, _)) if nr.wrapping_sub(*alt) > 0x8000_0000 => return,
-            Some((alt, v)) if *alt == nr && v.len() == teile as usize => {}
-            Some((alt, _)) if *alt == nr => return,
+            Some((_, alt, _)) if nr.wrapping_sub(*alt) > 0x8000_0000 => return,
+            Some((_, alt, v)) if *alt == nr && v.len() == teile as usize => {}
+            Some((_, alt, _)) if *alt == nr => return,
             _ => {
                 // ein Bild fehlt (unvollständig oder übersprungen): H.264 braucht ein Schlüsselbild
                 if self.video_fertig != 0 && nr != self.video_fertig.wrapping_add(1) {
                     self.d.geteilt.video_key_anfordern.store(true, Relaxed);
                     self.d.geteilt.video_rein.lock().unwrap().push(vec![b'L']);
                 }
-                self.video_empf = Some((nr, vec![None; teile as usize]));
+                self.video_empf = Some((von, nr, vec![None; teile as usize]));
             }
         }
-        let Some((_, v)) = self.video_empf.as_mut() else { return };
+        let Some((_, _, v)) = self.video_empf.as_mut() else { return };
         v[teil as usize] = Some(l.rest().to_vec());
         if v.iter().all(|t| t.is_some()) {
             let bild: Vec<u8> = v.iter().flat_map(|t| t.clone().unwrap_or_default()).collect();
@@ -884,35 +967,38 @@ impl Netz {
             }
             q.push(bild);
             // Nummer merken, Teile freigeben (Nachzügler desselben Bildes nicht neu sammeln)
-            self.video_empf = Some((nr, Vec::new()));
+            self.video_empf = Some((von, nr, Vec::new()));
             self.video_fertig = nr;
         }
     }
 
-    fn mix_empfangen(&mut self, k: &[u8]) {
+    fn mix_empfangen(&mut self, von: u64, k: &[u8]) {
         let mut l = Leser::neu(k, 0);
         let (Some(art), Some(fassung), Some(teil), Some(teile)) = (l.u8(), l.u32(), l.u8(), l.u8()) else { return };
         if teile == 0 || teil >= teile || art > 1 {
             return;
         }
         let schluessel = (art, fassung);
-        if self.mix_teile.as_ref().map(|m| m.0) != Some(schluessel) {
-            self.mix_teile = Some((schluessel, vec![None; teile as usize]));
+        if self.mix_teile.get(&von).map(|m| m.0) != Some(schluessel) {
+            self.mix_teile.insert(von, (schluessel, vec![None; teile as usize]));
         }
-        let Some((_, v)) = self.mix_teile.as_mut() else { return };
+        let Some((_, v)) = self.mix_teile.get_mut(&von) else { return };
         if v.len() != teile as usize {
             return;
         }
         v[teil as usize] = Some(l.rest().to_vec());
         if v.iter().all(|t| t.is_some()) {
             let daten: Vec<u8> = v.iter().flat_map(|t| t.clone().unwrap_or_default()).collect();
-            self.mix_teile = None;
+            self.mix_teile.remove(&von);
             if let Ok(text) = String::from_utf8(daten) {
                 let g = &self.d.geteilt;
                 if art == 0 {
-                    *g.fern_mix.lock().unwrap() = Some(text);
-                } else {
-                    *g.fern_setzen.lock().unwrap() = Some(text);
+                    g.fern_mix.lock().unwrap().insert(von, text);
+                } else if let Some((ziel, rest)) = text.split_once('\u{1d}') {
+                    // Änderung an einem bestimmten Mischpult: nur übernehmen, wenn es unseres ist
+                    if u64::from_str_radix(ziel, 16).ok() == Some(self.d.krypto.sitzung) {
+                        *g.fern_setzen.lock().unwrap() = Some(rest.to_string());
+                    }
                 }
             }
         }
@@ -1007,7 +1093,7 @@ impl Netz {
         c.offen = self.chat_offen.len();
     }
 
-    fn audio(&mut self, k: &[u8]) {
+    fn audio(&mut self, i: usize, k: &[u8]) {
         let mut l = Leser::neu(k, 0);
         let (Some(codec), Some(flags), Some(frames), Some(rate), Some(seq)) = (l.u8(), l.u8(), l.u16(), l.u32(), l.u32()) else {
             return;
@@ -1042,9 +1128,10 @@ impl Netz {
                 }
             }
         }
-        self.audio_zuletzt = Some(Instant::now());
+        self.gegen[i].audio_zuletzt = Some(Instant::now());
+        let slot = self.gegen[i].slot;
         let vorher = if hat_vorher { Some(&self.proben_vorher[..]) } else { None };
-        self.empfang.paket(seq, rate, &self.proben, vorher);
+        self.empfang[slot].paket(seq, rate, &self.proben, vorher);
         // Rückkopplungsschutz auf der Mono-Summe
         self.mono.clear();
         self.mono.extend(self.proben.chunks_exact(2).map(|p| 0.5 * (p[0] + p[1])));
@@ -1064,41 +1151,44 @@ impl Netz {
         }
     }
 
-    fn ping(&mut self, k: &[u8], von: SocketAddr, direkt: bool) {
+    fn ping(&mut self, i: usize, k: &[u8], von: SocketAddr, direkt: bool) {
         let mut l = Leser::neu(k, 0);
         let (Some(art), Some(_weg), Some(_), Some(t)) = (l.u8(), l.u8(), l.u16(), l.u64()) else { return };
         let (Some(puffer), Some(aus), Some(ein), Some(verlust)) = (l.f32(), l.f32(), l.f32(), l.f32()) else { return };
-        let a = &self.d.geteilt.anzeige;
-        a.partner_puffer_ms.set(puffer);
-        a.partner_aus_ms.set(aus);
-        a.partner_ein_ms.set(ein);
-        a.partner_verlust.set(verlust);
+        let _stumm = l.u8();
+        let an = l.u64().unwrap_or(0);
+        self.gegen[i].stat = [puffer, aus, ein, verlust];
+        let absender = self.gegen[i].sitzung;
         if art == 0 {
-            // Ping beantworten – auf demselben Weg zurück
-            self.klar = self.statistik_inhalt(1, direkt as u8, t);
+            // Ping beantworten – auf demselben Weg zurück, an den Absender adressiert
+            self.klar = self.statistik_inhalt(1, direkt as u8, t, absender);
             self.d.krypto.versiegeln(T_PING, &self.klar, &mut self.raus);
             let ziel = if direkt { Some(von) } else { self.server };
             if let Some(z) = ziel {
                 self.senden(z);
             }
-            if direkt && !self.extra_kandidaten.contains(&von) && self.extra_kandidaten.len() < 4 {
-                self.extra_kandidaten.push(von);
+            let x = &mut self.gegen[i];
+            if direkt && !x.extra_kandidaten.contains(&von) && x.extra_kandidaten.len() < 4 {
+                x.extra_kandidaten.push(von);
             }
         } else {
+            // Antwort über den Server erreicht alle – nur die eigenen auswerten
+            if an != 0 && an != self.d.krypto.sitzung {
+                return;
+            }
             let jetzt = self.start.elapsed().as_micros() as u64;
             let rtt = jetzt.saturating_sub(t) as f32 / 1000.0;
             if rtt > 5000.0 {
                 return;
             }
             let glatt = |alt: f32| if alt < 0.0 { rtt } else { alt + (rtt - alt) * 0.2 };
+            let x = &mut self.gegen[i];
             if direkt {
-                self.rtt_direkt = glatt(self.rtt_direkt);
-                self.direkt = Some(von);
-                self.direkt_zuletzt = Some(Instant::now());
-                a.rtt_direkt_ms.set(self.rtt_direkt);
+                x.rtt_direkt = glatt(x.rtt_direkt);
+                x.direkt = Some(von);
+                x.direkt_zuletzt = Some(Instant::now());
             } else {
-                self.rtt_relay = glatt(self.rtt_relay);
-                a.rtt_relay_ms.set(self.rtt_relay);
+                x.rtt_relay = glatt(x.rtt_relay);
             }
         }
     }
@@ -1175,110 +1265,146 @@ impl Netz {
         self.mix_senden();
         self.video_senden();
 
-        // Pings: über den Server und direkt (Lochstanzen)
-        let direkt_ok = ms_seit(self.direkt_zuletzt) < 1200.0;
-        if self.akt_sitzung.is_some() || self.partner.is_some() {
-            if let Some(s) = self.server {
+        // Pings: einer über den Server (erreicht alle), dazu je Gegenstelle direkt (Lochstanzen)
+        if !self.gegen.is_empty() {
+            if let Some(srv) = self.server {
                 if jetzt.duration_since(self.t_ping_relay) >= Duration::from_millis(200) {
-                    self.ping_senden(s, false);
+                    self.ping_senden(srv, false);
                     self.t_ping_relay = jetzt;
                 }
             }
+        }
+        for i in 0..self.gegen.len() {
+            let x = &self.gegen[i];
+            let direkt_ok = ms_seit(x.direkt_zuletzt) < 1200.0;
             let takt = if direkt_ok {
                 200
-            } else if jetzt.duration_since(self.lochstanzen_seit) < Duration::from_secs(15) {
+            } else if jetzt.duration_since(x.lochstanzen_seit) < Duration::from_secs(15) {
                 250
             } else {
                 2000
             };
-            if jetzt.duration_since(self.t_ping_direkt) >= Duration::from_millis(takt) {
-                self.t_ping_direkt = jetzt;
-                if direkt_ok {
-                    if let Some(d) = self.direkt {
-                        self.ping_senden(d, true);
-                    }
-                } else {
-                    let mut ziele: Vec<SocketAddr> = Vec::new();
-                    if let Some(p) = &self.partner {
-                        ziele.push(p.oeffentlich);
-                        ziele.extend(p.lokal.iter().copied());
-                    }
-                    ziele.extend(self.extra_kandidaten.iter().copied());
-                    ziele.retain(|a| a.is_ipv4() && Some(*a) != self.server);
-                    ziele.dedup();
-                    for z in ziele {
-                        self.ping_senden(z, true);
-                    }
-                }
+            if jetzt.duration_since(x.t_ping_direkt) < Duration::from_millis(takt) {
+                continue;
+            }
+            let ziele: Vec<SocketAddr> = if direkt_ok {
+                x.direkt.into_iter().collect()
+            } else {
+                let mut z: Vec<SocketAddr> = x.oeffentlich.into_iter().chain(x.lokal.iter().copied()).chain(x.extra_kandidaten.iter().copied()).collect();
+                z.retain(|a| a.is_ipv4() && Some(*a) != self.server);
+                z.dedup();
+                z
+            };
+            self.gegen[i].t_ping_direkt = jetzt;
+            for z in ziele {
+                self.ping_senden(z, true);
             }
         }
 
-        // Weg wählen (mit Hysterese)
-        let relay_ok = self.server.is_some() && self.akt_sitzung.is_some();
-        let direkt_besser = |schwelle: f32| self.rtt_relay < 0.0 || self.rtt_direkt <= self.rtt_relay + schwelle;
-        let weg = if direkt_ok && (!relay_ok || direkt_besser(if self.weg == 2 { 3.0 } else { 1.0 })) {
+        // Weg je Gegenstelle (mit Hysterese); Ziele: direkte Adressen + einmal der Server
+        let relay_ok = self.server.is_some();
+        let mut ziele: Vec<SocketAddr> = Vec::new();
+        let mut ueber_server = false;
+        for x in &mut self.gegen {
+            let direkt_ok = ms_seit(x.direkt_zuletzt) < 1200.0;
+            let schwelle = if x.weg == 2 { 3.0 } else { 1.0 };
+            let direkt_besser = x.rtt_relay < 0.0 || x.rtt_direkt <= x.rtt_relay + schwelle;
+            x.weg = if direkt_ok && (!relay_ok || direkt_besser) {
+                2
+            } else if relay_ok {
+                1
+            } else {
+                0
+            };
+            match (x.weg, x.direkt) {
+                (2, Some(d)) => ziele.push(d),
+                (1, _) => ueber_server = true,
+                _ => {}
+            }
+        }
+        if ueber_server {
+            if let Some(srv) = self.server {
+                ziele.push(srv);
+            }
+        }
+        for (k, z) in g.ziele.iter().enumerate() {
+            z.store(ziel_kodieren(ziele.get(k).copied()), Relaxed);
+        }
+        let weg = if self.gegen.is_empty() {
+            0
+        } else if self.gegen.iter().all(|x| x.weg == 2) {
             2
-        } else if relay_ok {
+        } else if self.gegen.iter().any(|x| x.weg != 0) {
             1
         } else {
             0
         };
-        self.weg = weg;
-        let ziel = match weg {
-            2 => self.direkt,
-            1 => self.server,
-            _ => None,
-        };
-        g.ziel.store(ziel_kodieren(ziel), Relaxed);
         g.anzeige.weg.store(weg, Relaxed);
-        if let (Some(q), Some(z)) = (&self.qos, ziel) {
-            if !self.qos_markiert.contains(&z) {
-                q.markieren(&self.d.sock, z);
-                self.qos_markiert.push(z);
+        // Anzeige: jeweils der schlechteste Wert aller Gegenstellen
+        let max = |f: &dyn Fn(&Gegen) -> f32| self.gegen.iter().map(f).fold(-1.0f32, f32::max);
+        g.anzeige.rtt_direkt_ms.set(max(&|x| if x.weg == 2 { x.rtt_direkt } else { -1.0 }));
+        g.anzeige.rtt_relay_ms.set(max(&|x| x.rtt_relay));
+        g.anzeige.partner_puffer_ms.set(max(&|x| x.stat[0]));
+        g.anzeige.partner_aus_ms.set(max(&|x| x.stat[1]));
+        g.anzeige.partner_ein_ms.set(max(&|x| x.stat[2]));
+        g.anzeige.partner_verlust.set(max(&|x| x.stat[3]).max(0.0));
+        if let Some(q) = &self.qos {
+            for z in &ziele {
+                if !self.qos_markiert.contains(z) {
+                    q.markieren(&self.d.sock, *z);
+                    self.qos_markiert.push(*z);
+                }
             }
         }
 
         if jetzt.duration_since(self.t_statistik) >= Duration::from_secs(1) {
             self.t_statistik = jetzt;
-            let e = self.empfang.empfangen - self.alt_empfangen;
-            let v = self.empfang.verloren - self.alt_verloren;
-            self.alt_empfangen = self.empfang.empfangen;
-            self.alt_verloren = self.empfang.verloren;
-            let p = if e + v > 0 { v as f32 * 100.0 / (e + v) as f32 } else { 0.0 };
-            let alt = g.anzeige.verlust_prozent.get();
-            g.anzeige.verlust_prozent.set(alt + (p - alt) * 0.3);
+            let mut schlechtester = 0.0f32;
+            for x in &mut self.gegen {
+                let em = &self.empfang[x.slot];
+                let e = em.empfangen.saturating_sub(x.alt_empfangen);
+                let v = em.verloren.saturating_sub(x.alt_verloren);
+                x.alt_empfangen = em.empfangen;
+                x.alt_verloren = em.verloren;
+                let p = if e + v > 0 { v as f32 * 100.0 / (e + v) as f32 } else { 0.0 };
+                x.verlust += (p - x.verlust) * 0.3;
+                schlechtester = schlechtester.max(x.verlust);
+            }
+            g.anzeige.verlust_prozent.set(schlechtester);
         }
 
         if jetzt.duration_since(self.t_status) >= Duration::from_millis(250) {
             self.t_status = jetzt;
-            let partner = g.anzeige.partner.lock().unwrap().clone();
             let text = if self.raum_voll {
-                format!("Raum „{}“ ist schon mit zwei Teilnehmern belegt.", self.d.raum_name)
+                format!("Raum „{}“ ist voll ({} Teilnehmer).", self.d.raum_name, MAX_TEILNEHMER)
             } else if self.server.is_none() && weg == 0 {
                 if jetzt.duration_since(self.server_seit) > Duration::from_secs(3) {
                     "Server nicht erreichbar – UDP wird vermutlich von der Firewall gesperrt (Ports 3478, 443, 47800).".into()
                 } else {
                     "Verbinde mit dem Server …".into()
                 }
-            } else if self.akt_sitzung.is_none() {
-                format!("Im Raum „{}“ – warte auf die Gegenstelle (gleiches Passwort) …", self.d.raum_name)
-            } else if self.krypto_fehler > 20 && ms_seit(self.krypto_ok) > 2000.0 {
-                format!("„{partner}“ ist da, aber das Passwort stimmt nicht überein.")
+            } else if self.gegen.is_empty() {
+                format!("Im Raum „{}“ – warte auf die anderen (gleiches Passwort) …", self.d.raum_name)
             } else {
-                let w = match weg {
-                    2 => "direkte Verbindung",
-                    1 => "über den Server",
-                    _ => "Verbindung wird aufgebaut",
+                let namen: Vec<String> = self.gegen.iter().map(|x| format!("„{}“", if x.name.is_empty() { "…" } else { &x.name })).collect();
+                let direkt = self.gegen.iter().filter(|x| x.weg == 2).count();
+                let w = if direkt == self.gegen.len() {
+                    "direkte Verbindung".to_string()
+                } else if direkt == 0 {
+                    "über den Server".to_string()
+                } else {
+                    format!("{direkt} direkt, {} über den Server", self.gegen.len() - direkt)
                 };
-                let ton = if ms_seit(self.audio_zuletzt) > 1000.0 { " – noch kein Ton von dort" } else { "" };
-                format!("Verbunden mit „{partner}“ ({w}){ton}")
+                let still = self.gegen.iter().filter(|x| ms_seit(x.audio_zuletzt) > 1000.0).count();
+                let ton = if still > 0 { " – noch nicht von allen Ton" } else { "" };
+                format!("Verbunden mit {} ({w}){ton}", namen.join(", "))
             };
             g.status(text);
         }
     }
 }
 
-pub fn laufen(d: NetzDaten, empfang: Empfang) {
+pub fn laufen(d: NetzDaten, empfang: Vec<Empfang>) {
     let _mm = crate::audio::Mmcss::neu();
     let _ = d.sock.set_read_timeout(Some(Duration::from_millis(5)));
     let jetzt = Instant::now();
@@ -1286,6 +1412,7 @@ pub fn laufen(d: NetzDaten, empfang: Empfang) {
     let mut n = Netz {
         d,
         empfang,
+        gegen: Vec::new(),
         start: jetzt,
         kandidaten: Vec::new(),
         dns_naechster: jetzt,
@@ -1295,26 +1422,10 @@ pub fn laufen(d: NetzDaten, empfang: Empfang) {
         keks: 0,
         lokal: Vec::new(),
         raum_voll: false,
-        partner: None,
-        akt_sitzung: None,
-        wiederholschutz: Wiederholschutz::neu(),
-        direkt: None,
-        direkt_zuletzt: None,
-        lochstanzen_seit: jetzt,
-        extra_kandidaten: Vec::new(),
-        rtt_direkt: -1.0,
-        rtt_relay: -1.0,
-        weg: 0,
         t_hallo: fern,
         t_ping_relay: fern,
-        t_ping_direkt: fern,
         t_status: fern,
         t_statistik: jetzt,
-        alt_empfangen: 0,
-        alt_verloren: 0,
-        krypto_fehler: 0,
-        krypto_ok: None,
-        audio_zuletzt: None,
         spektrum: Spektrum::neu(),
         waechter: Waechter::neu(),
         proben: Vec::with_capacity(4096),
@@ -1332,12 +1443,13 @@ pub fn laufen(d: NetzDaten, empfang: Empfang) {
         chat_geholt: None,
         geheim: 0,
         mix_fassung: 0,
-        mix_teile: None,
+        mix_teile: std::collections::HashMap::new(),
         video_bild: None,
         video_nr: 0,
         video_guthaben: 0.0,
         video_t: jetzt,
         video_empf: None,
+        video_von_t: None,
         video_fertig: 0,
         video_bitte: None,
     };
@@ -1354,7 +1466,9 @@ pub fn laufen(d: NetzDaten, empfang: Empfang) {
         kopf_schreiben(&mut n.raus, T_TSCHUESS, n.d.krypto.sitzung);
         let _ = n.d.sock.send_to(&n.raus, s);
     }
-    n.d.geteilt.ziel.store(0, Relaxed);
+    for z in &n.d.geteilt.ziele {
+        z.store(0, Relaxed);
+    }
 }
 
 #[cfg(test)]

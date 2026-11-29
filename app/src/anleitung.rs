@@ -4,7 +4,7 @@ pub const TEXT_ROH: &str = r#"JAMCENTER – EIGENEN SERVER EINRICHTEN
 by .audiosport
 
 Wozu der Server da ist
-Der Server ist nur Treffpunkt und Uhr: Er bringt zwei Räume zusammen, führt den Metronom-Takt
+Der Server ist nur Treffpunkt und Uhr: Er bringt die Räume zusammen (bis zu acht), führt den Metronom-Takt
 und leitet den Ton weiter, falls keine direkte Verbindung möglich ist. Er sieht Raumname und
 Passwort nur als Prüfsumme – Ton und Chat sind Ende-zu-Ende verschlüsselt. Nur während einer
 Aufnahme bekommt er den Ton zum Mischen. Er braucht kaum Leistung (ein kleiner VPS reicht,
@@ -57,13 +57,13 @@ Andere Ports
   mit Port wird nur dieser eine benutzt, ohne Port probiert Jamcenter 3478, 443 und 47800.
 
 3. In Jamcenter eintragen
-  Im Feld „Server“ den Namen oder die IP-Adresse des Servers eintragen (beide Räume denselben).
+  Im Feld „Server“ den Namen oder die IP-Adresse des Servers eintragen (alle denselben).
   Beide Seiten brauchen dieselbe Jamcenter-Version (ab 1.8.0 Protokoll 2).
 
 Fehlersuche
 - „Server nicht erreichbar“: Ports in Server-Firewall, Anbieter-Firewall und Firewall vor Ort prüfen
   (ausgehend UDP zu diesen Ports muss erlaubt sein).
-- „Raum ist schon belegt“: Ein Raum fasst zwei Teilnehmer – anderen Raumnamen wählen.
+- „Raum ist voll“: Ein Raum fasst acht Teilnehmer – anderen Raumnamen wählen.
 - Die Gegenstelle erscheint nicht: Raumname UND Passwort müssen auf beiden Seiten gleich sein
   (mit anderem Passwort landet man in einem anderen Raum).
 - Port 443 belegt (z. B. Webserver mit HTTP/3): Der Server nutzt dann nur die übrigen Ports.

@@ -22,6 +22,8 @@ const EINBLENDEN: usize = 48;
 
 pub struct Empfang {
     prod: rtrb::Producer<f32>,
+    /// Platz (= Index des Stroms in `Geteilt::stroeme`)
+    k: usize,
     erwartet: Option<u32>,
     letztes: Vec<f32>,
     verdeckt: bool,
@@ -44,9 +46,10 @@ pub struct Empfang {
 const LECK: f64 = 0.0002;
 
 impl Empfang {
-    pub fn neu(prod: rtrb::Producer<f32>, geteilt: Arc<Geteilt>) -> Self {
+    pub fn neu(prod: rtrb::Producer<f32>, geteilt: Arc<Geteilt>, k: usize) -> Self {
         Empfang {
             prod,
+            k,
             erwartet: None,
             letztes: Vec::new(),
             verdeckt: false,
@@ -85,7 +88,7 @@ impl Empfang {
             self.j_akt = 0.0;
             self.j_start = t_ms;
         }
-        self.geteilt.jitter_ms.set(self.j_akt.max(self.j_alt).min(200.0) as f32);
+        self.geteilt.stroeme[self.k].jitter_ms.set(self.j_akt.max(self.j_alt).min(200.0) as f32);
     }
 
     fn jitter_neu(&mut self) {
@@ -101,7 +104,16 @@ impl Empfang {
         self.jitter_neu();
         self.j_akt = 0.0;
         self.j_alt = 0.0;
-        self.geteilt.reset.store(true, Relaxed);
+        self.geteilt.stroeme[self.k].reset.store(true, Relaxed);
+    }
+
+    /// Gegenstelle weg: Platz leeren (die Wiedergabe hört auf, diesen Strom zu spielen)
+    pub fn freigeben(&mut self) {
+        self.rate = 0;
+        self.geteilt.stroeme[self.k].quell_rate.store(0, Relaxed);
+        self.empfangen = 0;
+        self.verloren = 0;
+        self.zuruecksetzen();
     }
 
     /// `proben` = Stereo-Paare (L, R verschachtelt)
@@ -117,10 +129,10 @@ impl Empfang {
         }
         if rate != self.rate {
             self.rate = rate;
-            self.geteilt.quell_rate.store(rate, Relaxed);
+            self.geteilt.stroeme[self.k].quell_rate.store(rate, Relaxed);
             self.zuruecksetzen();
         }
-        self.geteilt.paket_frames.store(frames as u32, Relaxed);
+        self.geteilt.stroeme[self.k].paket_frames.store(frames as u32, Relaxed);
         let Some(e) = self.erwartet else {
             self.empfangen += 1;
             self.jitter_neu();
@@ -258,9 +270,9 @@ impl Begrenzer {
     }
 }
 
-pub struct Wiedergabe {
+/// Wiedergabe eines Empfangsstroms (eine Gegenstelle): Jitterpuffer + Resampler + Regler
+struct TonStrom {
     cons: rtrb::Consumer<f32>,
-    aus_rate: f64,
     spielt: bool,
     h: [[f32; 4]; CH],
     frac: f64,
@@ -273,6 +285,14 @@ pub struct Wiedergabe {
     verstaerkung: f32,
     verst_ziel: f32,
     springen: bool,
+    tmp: Vec<f32>,
+    /// Füllstand/Ziel für die Anzeige (ms), None = spielt nicht
+    anzeige: Option<(f32, f32)>,
+}
+
+pub struct Wiedergabe {
+    stroeme: Vec<TonStrom>,
+    aus_rate: f64,
     begrenzer: Begrenzer,
     klick: KlickGeber,
     spur: SpurGeber,
@@ -287,11 +307,10 @@ const MAX_KORR: f64 = 0.004;
 const MAX_ZIEL_MS: f64 = 150.0;
 const RESERVE_MS: f64 = 0.5;
 
-impl Wiedergabe {
-    pub fn neu(cons: rtrb::Consumer<f32>, aus_rate: u32, geteilt: Arc<Geteilt>) -> Self {
-        Wiedergabe {
+impl TonStrom {
+    fn neu(cons: rtrb::Consumer<f32>) -> Self {
+        TonStrom {
             cons,
-            aus_rate: aus_rate as f64,
             spielt: false,
             h: [[0.0; 4]; CH],
             frac: 0.0,
@@ -304,25 +323,9 @@ impl Wiedergabe {
             verstaerkung: 0.0,
             verst_ziel: 1.0,
             springen: false,
-            begrenzer: Begrenzer::neu(aus_rate as f32),
-            klick: KlickGeber::neu(),
-            spur: SpurGeber::default(),
-            monitor_lese: None,
-            geteilt,
+            tmp: Vec::new(),
+            anzeige: None,
         }
-    }
-
-    pub fn rate_setzen(&mut self, aus_rate: u32) {
-        if self.aus_rate != aus_rate as f64 {
-            self.aus_rate = aus_rate as f64;
-            self.begrenzer = Begrenzer::neu(aus_rate as f32);
-            self.spielt = false;
-        }
-    }
-
-    #[cfg(test)]
-    pub fn ziel_ms(&self) -> f64 {
-        self.ziel_ms
     }
 
     fn leeren(&mut self) {
@@ -345,7 +348,183 @@ impl Wiedergabe {
         Some(p)
     }
 
-    /// Wiedergabeblock füllen (Stereo-Paare): Ton der Gegenstelle + Metronom
+    /// Diesen Strom in `aus` dazumischen (ohne Lautstärke/Begrenzer – das macht die Summe)
+    fn mischen(&mut self, aus: &mut [f32], g: &Geteilt, k: usize, aus_rate: f64) {
+        let st = &g.stroeme[k];
+        if st.reset.swap(false, Relaxed) {
+            self.leeren();
+            self.spielt = false;
+        }
+        let in_rate = st.quell_rate.load(Relaxed) as f64;
+        let n = aus.len() / CH;
+        self.anzeige = None;
+        if in_rate < 8000.0 || n == 0 {
+            // kein Strom: Ring trotzdem leer halten
+            if self.cons.slots() > 0 && in_rate < 8000.0 {
+                self.leeren();
+            }
+            return;
+        }
+        let frames_im_ring = |s: &Self| s.cons.slots() / CH;
+        let dt = n as f64 / aus_rate;
+        let auto = g.regler.puffer_auto.load(Relaxed);
+        let paket_ms = st.paket_frames.load(Relaxed) as f64 * 1000.0 / in_rate;
+        let block_ms = n as f64 * 1000.0 / aus_rate;
+        let jitter = st.jitter_ms.get() as f64;
+        self.ziel_ms = (block_ms + paket_ms + jitter + RESERVE_MS + self.zuschlag_ms).min(MAX_ZIEL_MS);
+        // von Hand: Reserve über dem Minimum (Block + Paket), 0 = ohne Jitter-Reserve
+        let ziel = if auto {
+            self.ziel_ms
+        } else {
+            (block_ms + paket_ms + RESERVE_MS + (g.regler.puffer_ms.get() as f64).clamp(0.0, 100.0)).min(MAX_ZIEL_MS)
+        };
+        let ziel_frames = (ziel * in_rate / 1000.0) as usize;
+        let verhaeltnis_nenn = in_rate / aus_rate;
+        let benoetigt = (n as f64 * verhaeltnis_nenn * (1.0 + MAX_KORR)).ceil() as usize + 2;
+
+        if !self.spielt {
+            if frames_im_ring(self) >= ziel_frames.max(benoetigt) + 3 {
+                self.h = [[0.0; 4]; CH];
+                for i in 1..4 {
+                    let p = self.paar_holen().unwrap_or([0.0; CH]);
+                    for c in 0..CH {
+                        self.h[c][i] = p[c];
+                    }
+                }
+                self.frac = 0.0;
+                self.integral = 0.0;
+                self.fuell_ema = frames_im_ring(self) as f64 * 1000.0 / in_rate;
+                self.verstaerkung = 0.0;
+                self.verst_ziel = 1.0;
+                self.spielt = true;
+            } else {
+                self.anzeige = Some(((frames_im_ring(self) as f64 * 1000.0 / in_rate) as f32, ziel as f32));
+                return;
+            }
+        }
+
+        // Regler
+        let fuell_ms = frames_im_ring(self) as f64 * 1000.0 / in_rate;
+        let a = 1.0 - (-dt / 0.3).exp();
+        self.fuell_ema += (fuell_ms - self.fuell_ema) * a;
+        let fehler = self.fuell_ema - ziel;
+        if fehler > 15f64.max(ziel) && !self.springen {
+            // viel zu voll (z. B. nach Wegwechsel): ausblenden, Überschuss verwerfen, einblenden
+            self.springen = true;
+            self.verst_ziel = 0.0;
+        }
+        self.integral = (self.integral + fehler * dt).clamp(-MAX_KORR / KI * 0.5, MAX_KORR / KI * 0.5);
+        let korr = (KP * fehler + KI * self.integral).clamp(-MAX_KORR, MAX_KORR);
+        let schritt = verhaeltnis_nenn * (1.0 + korr);
+
+        let rampe = 1.0 / 48.0;
+        self.tmp.clear();
+        self.tmp.resize(n * CH, 0.0);
+        let mut unterlauf_bei = None;
+        for i in 0..n {
+            let t = self.frac as f32;
+            let l = hermite(self.h[0][0], self.h[0][1], self.h[0][2], self.h[0][3], t);
+            let r = hermite(self.h[1][0], self.h[1][1], self.h[1][2], self.h[1][3], t);
+            if self.verstaerkung < self.verst_ziel {
+                self.verstaerkung = (self.verstaerkung + rampe).min(self.verst_ziel);
+            } else if self.verstaerkung > self.verst_ziel {
+                self.verstaerkung = (self.verstaerkung - rampe).max(self.verst_ziel);
+            }
+            let v = self.verstaerkung;
+            self.tmp[i * CH] = l * v;
+            self.tmp[i * CH + 1] = r * v;
+            self.frac += schritt;
+            while self.frac >= 1.0 {
+                self.frac -= 1.0;
+                match self.paar_holen() {
+                    Some(p) => {
+                        for c in 0..CH {
+                            self.h[c] = [self.h[c][1], self.h[c][2], self.h[c][3], p[c]];
+                        }
+                    }
+                    None => {
+                        unterlauf_bei = Some(i + 1);
+                        break;
+                    }
+                }
+            }
+            if unterlauf_bei.is_some() {
+                break;
+            }
+        }
+        if let Some(ab) = unterlauf_bei {
+            // Aussetzer: kurz ausblenden, dann warten, bis der Puffer wieder voll ist
+            for c in 0..CH {
+                let mut letzter = if ab > 0 { self.tmp[(ab - 1) * CH + c] } else { 0.0 };
+                for i in ab..n {
+                    letzter *= 0.9;
+                    self.tmp[i * CH + c] = letzter;
+                }
+            }
+            self.spielt = false;
+            self.fenster_unterlauf = true;
+            g.anzeige.unterlaeufe.fetch_add(1, Relaxed);
+            if auto {
+                self.zuschlag_ms = (self.zuschlag_ms + 1.0).min(50.0);
+            }
+        }
+        if self.springen && self.verstaerkung <= 0.0 {
+            let ueber = frames_im_ring(self).saturating_sub(ziel_frames) * CH;
+            if let Ok(c) = self.cons.read_chunk(ueber) {
+                c.commit_all();
+            }
+            self.fuell_ema = ziel;
+            self.integral = 0.0;
+            self.springen = false;
+            self.verst_ziel = 1.0;
+        }
+
+        // Zuschlag langsam abbauen, solange keine Aussetzer kommen
+        self.fenster_t += dt;
+        if self.fenster_t >= 2.0 {
+            if !self.fenster_unterlauf {
+                self.zuschlag_ms = (self.zuschlag_ms - 0.1).max(0.0);
+            }
+            self.fenster_t = 0.0;
+            self.fenster_unterlauf = false;
+        }
+        for (a, t) in aus.iter_mut().zip(&self.tmp) {
+            *a += *t;
+        }
+        self.anzeige = Some((self.fuell_ema as f32, ziel as f32));
+    }
+}
+
+impl Wiedergabe {
+    /// `cons` = ein Ring je Gegenstelle (Platz = Index)
+    pub fn neu(cons: Vec<rtrb::Consumer<f32>>, aus_rate: u32, geteilt: Arc<Geteilt>) -> Self {
+        Wiedergabe {
+            stroeme: cons.into_iter().map(TonStrom::neu).collect(),
+            aus_rate: aus_rate as f64,
+            begrenzer: Begrenzer::neu(aus_rate as f32),
+            klick: KlickGeber::neu(),
+            spur: SpurGeber::default(),
+            monitor_lese: None,
+            geteilt,
+        }
+    }
+
+    pub fn rate_setzen(&mut self, aus_rate: u32) {
+        if self.aus_rate != aus_rate as f64 {
+            self.aus_rate = aus_rate as f64;
+            self.begrenzer = Begrenzer::neu(aus_rate as f32);
+            for s in &mut self.stroeme {
+                s.spielt = false;
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub fn ziel_ms(&self) -> f64 {
+        self.stroeme[0].ziel_ms
+    }
+
+    /// Wiedergabeblock füllen (Stereo-Paare): Ton aller Gegenstellen + Metronom
     pub fn fuellen(&mut self, aus: &mut [f32]) {
         self.ton_fuellen(aus);
         let g = self.geteilt.clone();
@@ -388,150 +567,32 @@ impl Wiedergabe {
         self.monitor_lese = Some(lese + n as u64);
     }
 
+    /// Alle Ströme mischen, dann Lautstärke und Begrenzer auf die Summe
     fn ton_fuellen(&mut self, aus: &mut [f32]) {
         let g = self.geteilt.clone();
-        if g.reset.swap(false, Relaxed) {
-            self.leeren();
-            self.spielt = false;
-        }
-        let in_rate = g.quell_rate.load(Relaxed) as f64;
-        let n = aus.len() / CH;
-        if in_rate < 8000.0 || n == 0 {
-            aus.fill(0.0);
-            g.anzeige.puffer_ist_ms.set(0.0);
-            return;
-        }
-        let frames_im_ring = |s: &Self| s.cons.slots() / CH;
-        let dt = n as f64 / self.aus_rate;
-        let auto = g.regler.puffer_auto.load(Relaxed);
-        let paket_ms = g.paket_frames.load(Relaxed) as f64 * 1000.0 / in_rate;
-        let block_ms = n as f64 * 1000.0 / self.aus_rate;
-        let jitter = g.jitter_ms.get() as f64;
-        self.ziel_ms = (block_ms + paket_ms + jitter + RESERVE_MS + self.zuschlag_ms).min(MAX_ZIEL_MS);
-        // von Hand: Reserve über dem Minimum (Block + Paket), 0 = ohne Jitter-Reserve
-        let ziel = if auto {
-            self.ziel_ms
-        } else {
-            (block_ms + paket_ms + RESERVE_MS + (g.regler.puffer_ms.get() as f64).clamp(0.0, 100.0)).min(MAX_ZIEL_MS)
-        };
-        let ziel_frames = (ziel * in_rate / 1000.0) as usize;
-        let verhaeltnis_nenn = in_rate / self.aus_rate;
-        let benoetigt = (n as f64 * verhaeltnis_nenn * (1.0 + MAX_KORR)).ceil() as usize + 2;
-
-        if !self.spielt {
-            if frames_im_ring(self) >= ziel_frames.max(benoetigt) + 3 {
-                self.h = [[0.0; 4]; CH];
-                for i in 1..4 {
-                    let p = self.paar_holen().unwrap_or([0.0; CH]);
-                    for c in 0..CH {
-                        self.h[c][i] = p[c];
-                    }
-                }
-                self.frac = 0.0;
-                self.integral = 0.0;
-                self.fuell_ema = frames_im_ring(self) as f64 * 1000.0 / in_rate;
-                self.verstaerkung = 0.0;
-                self.verst_ziel = 1.0;
-                self.spielt = true;
-            } else {
-                aus.fill(0.0);
-                g.anzeige.puffer_ist_ms.set((frames_im_ring(self) as f64 * 1000.0 / in_rate) as f32);
-                g.anzeige.puffer_ziel_ms.set(ziel as f32);
-                return;
+        aus.fill(0.0);
+        let rate = self.aus_rate;
+        let (mut ist, mut ziel, mut jitter) = (0.0f32, 0.0f32, 0.0f32);
+        for (k, s) in self.stroeme.iter_mut().enumerate() {
+            s.mischen(aus, &g, k, rate);
+            if let Some((i, z)) = s.anzeige {
+                ist = ist.max(i);
+                ziel = ziel.max(z);
+                jitter = jitter.max(g.stroeme[k].jitter_ms.get());
             }
         }
-
-        // Regler
-        let fuell_ms = frames_im_ring(self) as f64 * 1000.0 / in_rate;
-        let a = 1.0 - (-dt / 0.3).exp();
-        self.fuell_ema += (fuell_ms - self.fuell_ema) * a;
-        let fehler = self.fuell_ema - ziel;
-        if fehler > 15f64.max(ziel) && !self.springen {
-            // viel zu voll (z. B. nach Wegwechsel): ausblenden, Überschuss verwerfen, einblenden
-            self.springen = true;
-            self.verst_ziel = 0.0;
-        }
-        self.integral = (self.integral + fehler * dt).clamp(-MAX_KORR / KI * 0.5, MAX_KORR / KI * 0.5);
-        let korr = (KP * fehler + KI * self.integral).clamp(-MAX_KORR, MAX_KORR);
-        let schritt = verhaeltnis_nenn * (1.0 + korr);
-
         let lautst = db_zu_faktor(g.regler.lautstaerke_db.get());
-        let rampe = 1.0 / 48.0;
         let mut spitze = 0.0f32;
-        let mut unterlauf_bei = None;
-        for i in 0..n {
-            let t = self.frac as f32;
-            let l = hermite(self.h[0][0], self.h[0][1], self.h[0][2], self.h[0][3], t);
-            let r = hermite(self.h[1][0], self.h[1][1], self.h[1][2], self.h[1][3], t);
-            if self.verstaerkung < self.verst_ziel {
-                self.verstaerkung = (self.verstaerkung + rampe).min(self.verst_ziel);
-            } else if self.verstaerkung > self.verst_ziel {
-                self.verstaerkung = (self.verstaerkung - rampe).max(self.verst_ziel);
-            }
-            let v = self.verstaerkung * lautst;
-            let (zl, zr) = self.begrenzer.paar(l * v, r * v);
+        for p in aus.chunks_exact_mut(CH) {
+            let (zl, zr) = self.begrenzer.paar(p[0] * lautst, p[1] * lautst);
             spitze = spitze.max(zl.abs()).max(zr.abs());
-            aus[i * CH] = zl;
-            aus[i * CH + 1] = zr;
-            self.frac += schritt;
-            while self.frac >= 1.0 {
-                self.frac -= 1.0;
-                match self.paar_holen() {
-                    Some(p) => {
-                        for c in 0..CH {
-                            self.h[c] = [self.h[c][1], self.h[c][2], self.h[c][3], p[c]];
-                        }
-                    }
-                    None => {
-                        unterlauf_bei = Some(i + 1);
-                        break;
-                    }
-                }
-            }
-            if unterlauf_bei.is_some() {
-                break;
-            }
+            p[0] = zl;
+            p[1] = zr;
         }
-        if let Some(ab) = unterlauf_bei {
-            // Aussetzer: kurz ausblenden, dann warten, bis der Puffer wieder voll ist
-            for c in 0..CH {
-                let mut letzter = if ab > 0 { aus[(ab - 1) * CH + c] } else { 0.0 };
-                for i in ab..n {
-                    letzter *= 0.9;
-                    aus[i * CH + c] = letzter;
-                }
-            }
-            self.spielt = false;
-            self.fenster_unterlauf = true;
-            g.anzeige.unterlaeufe.fetch_add(1, Relaxed);
-            if auto {
-                self.zuschlag_ms = (self.zuschlag_ms + 1.0).min(50.0);
-            }
-        }
-        if self.springen && self.verstaerkung <= 0.0 {
-            let ueber = frames_im_ring(self).saturating_sub(ziel_frames) * CH;
-            if let Ok(c) = self.cons.read_chunk(ueber) {
-                c.commit_all();
-            }
-            self.fuell_ema = ziel;
-            self.integral = 0.0;
-            self.springen = false;
-            self.verst_ziel = 1.0;
-        }
-
-        // Zuschlag langsam abbauen, solange keine Aussetzer kommen
-        self.fenster_t += dt;
-        if self.fenster_t >= 2.0 {
-            if !self.fenster_unterlauf {
-                self.zuschlag_ms = (self.zuschlag_ms - 0.1).max(0.0);
-            }
-            self.fenster_t = 0.0;
-            self.fenster_unterlauf = false;
-        }
-
         g.anzeige.pegel_aus.max(spitze);
-        g.anzeige.puffer_ist_ms.set(self.fuell_ema as f32);
-        g.anzeige.puffer_ziel_ms.set(ziel as f32);
+        g.anzeige.puffer_ist_ms.set(ist);
+        g.anzeige.puffer_ziel_ms.set(ziel);
+        g.jitter_ms.set(jitter);
     }
 }
 
@@ -953,8 +1014,8 @@ mod tests {
         let g = Arc::new(Geteilt::neu());
         g.anzeige_zuruecksetzen();
         let (prod, cons) = rtrb::RingBuffer::new(RING);
-        let mut e = Empfang::neu(prod, g.clone());
-        let mut w = Wiedergabe::neu(cons, aus_rate, g.clone());
+        let mut e = Empfang::neu(prod, g.clone(), 0);
+        let mut w = Wiedergabe::neu(vec![cons], aus_rate, g.clone());
         let mut t_send = 0.0f64;
         let mut t_play = 0.0f64;
         let mut seq = 0u32;
@@ -1020,7 +1081,7 @@ mod tests {
     fn verlust_mit_kopie() {
         let g = Arc::new(Geteilt::neu());
         let (prod, mut cons) = rtrb::RingBuffer::new(RING);
-        let mut e = Empfang::neu(prod, g.clone());
+        let mut e = Empfang::neu(prod, g.clone(), 0);
         let a = stereo(&[0.1f32; 100]);
         let b = stereo(&[0.2f32; 100]);
         let c = stereo(&[0.3f32; 100]);

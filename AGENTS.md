@@ -115,7 +115,16 @@ Einstellungen `%APPDATA%\Jamcenter\` (`einstellungen.txt`, Passwort per DPAPI; a
   Neustart (`.alt` räumt der nächste Start weg); ohne Schreibrecht landet sie in Downloads. Releases legt `hochladen.ps1` an (Fassung OHNE
   Serveradresse, damit die Schuladresse nicht öffentlich wird; `-OhneRelease` zum Weglassen); der eigene Download bekommt die Fassung mit Vorgabe.
   Gespeicherte Server bleiben beim Update erhalten. Prüfen: `jamcenter --update`.
-- Testen hier am PC: frisch gebaute exe bekommen keine UDP-Antworten (auch nicht localhost), bis jemand die Windows-Firewall-Abfrage
+- **Mehrere Teilnehmer** (1.11.0, 2026-11-30): Raum bis 8 (`MAX_TEILNEHMER`), App bis 7 Gegenstellen (`MAX_GEGEN`). Je Gegenstelle ein
+  Empfangsplatz (`Empfang` mit Platz k, Ring, `Geteilt::stroeme[k]` = Rate/Paketgröße/Jitter/Reset) und ein `TonStrom` in der Wiedergabe; die
+  Ströme werden addiert, Lautstärke/Begrenzer auf die Summe – keine Zusatzlatenz. Netz: `Gegen` je Gegenstelle (Direktweg, Lochstanzen, RTT,
+  Wiederholschutz, Statistik); Ton geht an `Geteilt::ziele` = direkte Adressen + einmal der Server (verteilt an alle, Doppelte verwirft der
+  Empfänger über die Folgenummer). Ein Relay-Ping für alle, Antworten tragen die Ziel-Sitzung. Mischpult-Daten, Video und Steuerung nur über
+  den Server; Fern-Mischpult schaltet reihum durch die Gegenstellen (Änderung trägt die Ziel-Sitzung „hex\u{1d}Text“), Video zeigt
+  „Automatisch“ oder eine gewählte Gegenstelle (`video_wahl`/`video_von`). Anzeige = jeweils schlechtester Wert. Live mit 3 Test-Apps geprüft
+  (alle direkt, Puffer 7,8 ms, keine Aussetzer). Chat-Eingabe mehrzeilig (Enter senden, Umschalt+Enter Zeile, `chat_eingabe_proc`).
+- Testen hier am PC: Netz-Tests (`--test`, `--update`) nur mit `dangerouslyDisableSandbox` – in der Sandbox haben gestartete Programme kein Netz.
+- Testen hier am PC (alt): frisch gebaute exe bekommen keine UDP-Antworten (auch nicht localhost), bis jemand die Windows-Firewall-Abfrage
   „Zugriff zulassen“ bestätigt – Netztests also nur nach Freigabe durch den Nutzer.
 - Stolperstein (2026-11-27): `DrawTextW` nie mit leerem Text aufrufen (leerer Vec = ungültiger Zeiger → seltener Absturz 0xC000041D in USER32).
 - Gemessen: Trust-Webcam exklusiv 3 ms Periode; Heimanschluss (Kabel) ↔ Server ~28 ms RTT; 1 ms gesamt physikalisch unmöglich

@@ -739,7 +739,7 @@ pub fn diagnose(g: Arc<Geteilt>) -> String {
                 ausgang,
                 block: e.block,
                 sender: Sender::neu(sock, krypto, g.clone(), rate),
-                wiedergabe: Wiedergabe::neu(cons, rate, g.clone()),
+                wiedergabe: Wiedergabe::neu(vec![cons], rate, g.clone()),
                 mono_aus: vec![0.0; e.block],
                 paare_aus: vec![0.0; e.block * 2],
                 output_ready: (t.v().output_ready)(t.p) == ASE_OK,

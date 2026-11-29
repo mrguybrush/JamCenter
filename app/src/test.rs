@@ -43,7 +43,7 @@ pub fn laufen(args: &[String]) {
         u64::from_le_bytes(b) | 1
     };
     let krypto = Krypto::neu(&netz::schluessel(&raum, &passwort), sitzung);
-    let (prod, cons) = rtrb::RingBuffer::new(RING);
+    let (prods, mut cons): (Vec<_>, Vec<_>) = (0..crate::gemeinsam::MAX_GEGEN).map(|_| rtrb::RingBuffer::new(RING)).unzip();
     let g_server = server.clone();
     let d = NetzDaten {
         sock: sock.clone(),
@@ -56,7 +56,7 @@ pub fn laufen(args: &[String]) {
         ordner: netz::ablage_ordner(&raum, &passwort),
     };
     let gn = g.clone();
-    let t_netz = thread::spawn(move || netz::laufen(d, Empfang::neu(prod, gn)));
+    let t_netz = thread::spawn(move || netz::laufen(d, prods.into_iter().enumerate().map(|(k, p)| Empfang::neu(p, gn.clone(), k)).collect()));
 
     const RATE: u32 = 48_000;
     const BLOCK: usize = 128;
@@ -103,7 +103,7 @@ pub fn laufen(args: &[String]) {
     let pegel_lr = pegel_lr.clone();
     let t_wie = thread::spawn(move || {
         let _mm = crate::audio::Mmcss::neu();
-        let mut w = Wiedergabe::neu(cons, RATE, gw.clone());
+        let mut w = Wiedergabe::neu(std::mem::take(&mut cons), RATE, gw.clone());
         let mut block = [0.0f32; BLOCK * 2];
         let mut naechste = Instant::now();
         let mut zuvor_still = true;

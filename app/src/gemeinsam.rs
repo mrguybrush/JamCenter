@@ -279,18 +279,30 @@ pub struct Analyse {
     pub pegel_db: AtomicF32,
 }
 
+/// Höchstzahl Gegenstellen (Raum = 1 + MAX_GEGEN)
+pub const MAX_GEGEN: usize = 7;
+
+/// Zustand eines Empfangsstroms (eine Gegenstelle): Netz-Thread schreibt, Wiedergabe liest
+pub struct Strom {
+    pub quell_rate: AtomicU32,
+    pub paket_frames: AtomicU32,
+    /// gemessener Netzjitter dieses Stroms, ms
+    pub jitter_ms: AtomicF32,
+    pub reset: AtomicBool,
+}
+
 pub struct Geteilt {
     pub regler: Regler,
     pub anzeige: Anzeige,
     pub analyse: Analyse,
     pub stop: AtomicBool,
-    /// Aktuelles Ziel der Audiopakete: (IPv4 << 16 | Port), 0 = nicht senden
-    pub ziel: AtomicU64,
-    pub quell_rate: AtomicU32,
-    pub paket_frames: AtomicU32,
-    /// gemessener Netzjitter (Verspätung gegenüber dem frühesten Paket), ms
+    /// Ziele der Audiopakete (direkt zur Gegenstelle bzw. einmal zum Server, der an alle verteilt):
+    /// (IPv4 << 16 | Port), 0 = frei
+    pub ziele: [AtomicU64; MAX_GEGEN + 1],
+    /// je Gegenstelle ein Empfangsstrom (Platz = Index)
+    pub stroeme: [Strom; MAX_GEGEN],
+    /// größter Netzjitter aller Ströme (Anzeige), ms
     pub jitter_ms: AtomicF32,
-    pub reset: AtomicBool,
     /// Serveruhr − eigene Uhr in µs
     pub uhr_versatz: AtomicI64,
     pub uhr_ok: AtomicBool,
@@ -327,7 +339,13 @@ pub struct Geteilt {
     pub online: Mutex<Vec<String>>,
     /// Mischpult der Gegenstelle: zu senden (Art, Text), empfangener Stand, empfangene Änderung
     pub mix_raus: Mutex<Vec<(u8, String)>>,
-    pub fern_mix: Mutex<Option<String>>,
+    /// Mischpult-Stand je Gegenstelle (Sitzung -> Text)
+    pub fern_mix: Mutex<std::collections::HashMap<u64, String>>,
+    /// Gegenstellen (Sitzung, Name) in der Reihenfolge des Servers
+    pub teilnehmer: Mutex<Vec<(u64, String)>>,
+    /// Video: gewünschte Gegenstelle (0 = automatisch) und die, deren Bild gerade ankommt
+    pub video_wahl: AtomicU64,
+    pub video_von: AtomicU64,
     pub fern_setzen: Mutex<Option<String>>,
     /// Video: nächstes zu sendendes Bild (JPEG), zuletzt empfangenes, eigene Vorschau, Bitrate, Zustand
     pub video_raus: Mutex<Option<Vec<u8>>>,
@@ -415,11 +433,9 @@ impl Geteilt {
                 pegel_db: AtomicF32::neu(-120.0),
             },
             stop: AtomicBool::new(false),
-            ziel: AtomicU64::new(0),
-            quell_rate: AtomicU32::new(0),
-            paket_frames: AtomicU32::new(0),
+            ziele: [const { AtomicU64::new(0) }; MAX_GEGEN + 1],
+            stroeme: [const { Strom { quell_rate: AtomicU32::new(0), paket_frames: AtomicU32::new(0), jitter_ms: AtomicF32::neu(0.0), reset: AtomicBool::new(false) } }; MAX_GEGEN],
             jitter_ms: AtomicF32::neu(0.0),
-            reset: AtomicBool::new(false),
             uhr_versatz: AtomicI64::new(0),
             uhr_ok: AtomicBool::new(false),
             metronom: MetronomZustand {
@@ -446,7 +462,10 @@ impl Geteilt {
             chat_raus: Mutex::new(Vec::new()),
             online: Mutex::new(Vec::new()),
             mix_raus: Mutex::new(Vec::new()),
-            fern_mix: Mutex::new(None),
+            fern_mix: Mutex::new(std::collections::HashMap::new()),
+            teilnehmer: Mutex::new(Vec::new()),
+            video_wahl: AtomicU64::new(0),
+            video_von: AtomicU64::new(0),
             fern_setzen: Mutex::new(None),
             video_raus: Mutex::new(None),
             video_rein: Mutex::new(Vec::new()),
@@ -488,11 +507,16 @@ impl Geteilt {
         a.partner_ein_ms.set(-1.0);
         a.partner_verlust.set(0.0);
         self.stop.store(false, Relaxed);
-        self.ziel.store(0, Relaxed);
-        self.quell_rate.store(0, Relaxed);
-        self.paket_frames.store(0, Relaxed);
+        for z in &self.ziele {
+            z.store(0, Relaxed);
+        }
+        for s in &self.stroeme {
+            s.quell_rate.store(0, Relaxed);
+            s.paket_frames.store(0, Relaxed);
+            s.jitter_ms.set(0.0);
+            s.reset.store(true, Relaxed);
+        }
         self.jitter_ms.set(0.0);
-        self.reset.store(true, Relaxed);
         self.uhr_ok.store(false, Relaxed);
         self.metronom.an.store(false, Relaxed);
         *self.metronom_wunsch.lock().unwrap() = None;

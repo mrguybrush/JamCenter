@@ -73,6 +73,7 @@ const ID_VI_QUELLE: i32 = 4200;
 const ID_VI_FPS: i32 = 4201;
 const VIDEO_FPS: [u32; 6] = [5, 10, 15, 20, 25, 30];
 const ID_VI_KBIT: i32 = 4202;
+const ID_VI_ZEIGEN: i32 = 4203;
 /// wählbare Höchst-Bitrate (kbit/s); die Automatik nimmt sie zurück, sobald der Ton leidet
 const VIDEO_KBIT: [u32; 5] = [1000, 2000, 4000, 6000, 8000];
 const ID_ST_KANAL: i32 = 4100;
@@ -928,6 +929,9 @@ struct VideoFenster {
     quelle: HWND,
     fps: HWND,
     kbit: HWND,
+    /// Auswahl, wessen Video gezeigt wird ("Automatisch" + Gegenstellen) und die Sitzungen dazu
+    zeigen: HWND,
+    zeigen_liste: Vec<u64>,
     status: HWND,
     flaeche: RECT,
     /// Einträge der Quellen-Auswahl als Einstellungswert ("" = aus)
@@ -1062,6 +1066,9 @@ struct App {
     /// Mischpult der Gegenstelle: angezeigt?, ihre Regler (Kopie), Kanalnamen, letzter Stand von ihr,
     /// zuletzt an sie geschickte Änderung (Text, Zeit), letzte eigene Bedienung
     mp_fern: bool,
+    /// welche Gegenstelle das Fern-Mischpult zeigt, letzter Mischpult-Stand jeder Gegenstelle
+    fern_sitzung: u64,
+    fern_staende: std::collections::HashMap<u64, String>,
     fern: Arc<Geteilt>,
     fern_namen: Vec<String>,
     fern_text: String,
@@ -1573,7 +1580,7 @@ impl App {
         if self.sitzung.is_none() {
             if schalter(h_an) {
                 schalter_setzen(h_an, false);
-                hinweis(self.hwnd, "Erst verbinden: Das Metronom läuft auf dem Server und gilt für beide Räume.");
+                hinweis(self.hwnd, "Erst verbinden: Das Metronom läuft auf dem Server und gilt für alle im Raum.");
             }
             return;
         }
@@ -2015,7 +2022,7 @@ impl App {
         let x0 = if mit_logo { 66 } else { 20 };
         text_zeichnen(hdc, "JAMCENTER", &self.pr(x0, 8, 300, 34), C_AKZENT, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         SelectObject(hdc, self.font_klein);
-        text_zeichnen(hdc, "Live-Musik zwischen zwei Räumen", &self.pr(x0 + 176, 10, 300, 30), C_TEXT2, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        text_zeichnen(hdc, "Live-Musik zwischen mehreren Räumen", &self.pr(x0 + 176, 10, 300, 30), C_TEXT2, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         text_zeichnen(hdc, "by .audiosport", &self.pr(x0 + 2, 40, 300, 16), rgb(110, 110, 122), DT_LEFT | DT_SINGLELINE);
         // Karten
         SelectObject(hdc, self.font_titel);
@@ -2146,8 +2153,28 @@ impl App {
                 self.mix_gemeldet = (text, Instant::now());
             }
         }
-        // Stand der Gegenstelle
-        let stand = g.fern_mix.lock().unwrap().take();
+        // Stände aller Gegenstellen merken; angezeigt wird die gewählte
+        let teil = g.teilnehmer.lock().unwrap().clone();
+        let neu: Vec<(u64, String)> = g.fern_mix.lock().unwrap().drain().collect();
+        let mut stand = None;
+        for (s, t) in neu {
+            if s == self.fern_sitzung {
+                stand = Some(t.clone());
+            }
+            self.fern_staende.insert(s, t);
+        }
+        self.fern_staende.retain(|s, _| teil.iter().any(|t| t.0 == *s));
+        if !teil.iter().any(|t| t.0 == self.fern_sitzung) {
+            // gewählte Gegenstelle ist weg: eigenes Mischpult
+            self.fern_sitzung = 0;
+            self.fern_namen.clear();
+            if self.mp_fern {
+                self.mp_fern = false;
+                if self.mp.is_some() {
+                    self.mischpult_neu_aufbauen();
+                }
+            }
+        }
         if let Some(t) = stand {
             if let Some((namen, mix)) = t.split_once(MIX_NAMEN_ENDE) {
                 let namen: Vec<String> = namen.split(MIX_NAMEN_TRENNER).map(String::from).take(MAX_KANAELE).collect();
@@ -2193,23 +2220,62 @@ impl App {
             let geaendert = jetzt != self.fern_gesendet.0;
             let offen = jetzt != self.fern_text && self.fern_gesendet.1.elapsed() > Duration::from_secs(1);
             if (geaendert && self.fern_gesendet.1.elapsed() > Duration::from_millis(120)) || offen {
-                g.mix_raus.lock().unwrap().push((1, jetzt.clone()));
+                // an genau diese Gegenstelle (über den Server geht es an alle, die anderen ignorieren es)
+                g.mix_raus.lock().unwrap().push((1, format!("{:016x}\u{1d}{jetzt}", self.fern_sitzung)));
                 self.fern_gesendet = (jetzt, Instant::now());
             }
         }
     }
 
-    /// Zwischen eigenem Mischpult und dem der Gegenstelle umschalten
+    /// Reihum: eigenes Mischpult -> Gegenstelle 1 -> Gegenstelle 2 … -> eigenes
     unsafe fn mischpult_fern_umschalten(&mut self) {
-        if !self.mp_fern && self.fern_namen.is_empty() {
-            let h = self.mp.as_ref().map_or(self.hwnd, |m| m.hwnd);
-            hinweis(h, "Die Gegenstelle meldet (noch) kein Mischpult – erst verbinden. Beide brauchen Jamcenter 1.8 oder neuer.");
-            return;
+        let teil: Vec<(u64, String)> = self.geteilt.teilnehmer.lock().unwrap().iter().filter(|t| self.fern_staende.contains_key(&t.0)).cloned().collect();
+        let naechste = if self.mp_fern {
+            teil.iter().position(|t| t.0 == self.fern_sitzung).and_then(|i| teil.get(i + 1))
+        } else {
+            teil.first()
+        };
+        match naechste {
+            Some((s, _)) => {
+                if teil.is_empty() {
+                    return;
+                }
+                self.fern_sitzung = *s;
+                self.mp_fern = true;
+                // gemerkten Stand sofort zeigen
+                if let Some(t) = self.fern_staende.get(s).cloned() {
+                    self.fern_stand_anwenden(&t);
+                }
+            }
+            None if !self.mp_fern => {
+                let h = self.mp.as_ref().map_or(self.hwnd, |m| m.hwnd);
+                hinweis(h, "Keine Gegenstelle meldet (noch) ein Mischpult – erst verbinden. Alle brauchen Jamcenter 1.8 oder neuer.");
+                return;
+            }
+            None => self.mp_fern = false,
         }
-        self.mp_fern = !self.mp_fern;
         self.fern_bedient = None;
         self.fern_gesendet = (self.fern_text.clone(), Instant::now());
         self.mischpult_neu_aufbauen();
+    }
+
+    /// Mischpult-Stand einer Gegenstelle in die Fern-Regler übernehmen
+    unsafe fn fern_stand_anwenden(&mut self, t: &str) {
+        if let Some((namen, mix)) = t.split_once(MIX_NAMEN_ENDE) {
+            let namen: Vec<String> = namen.split(MIX_NAMEN_TRENNER).map(String::from).take(MAX_KANAELE).collect();
+            self.fern_namen = namen.clone();
+            self.fern.anzeige.kanal_anzahl.store(namen.len() as u32, Relaxed);
+            *self.fern.anzeige.kanal_namen.lock().unwrap() = namen.clone();
+            gemeinsam::mix_anwenden(&self.fern, mix, namen.len());
+            self.fern_text = gemeinsam::mix_text(&self.fern, namen.len());
+        }
+    }
+
+    /// Name der Gegenstelle, deren Mischpult gezeigt wird; ob danach noch eine kommt
+    fn fern_name(&self) -> (String, bool) {
+        let teil: Vec<(u64, String)> = self.geteilt.teilnehmer.lock().unwrap().iter().filter(|t| self.fern_staende.contains_key(&t.0)).cloned().collect();
+        let i = teil.iter().position(|t| t.0 == self.fern_sitzung);
+        (i.map(|i| teil[i].1.clone()).unwrap_or_default(), i.is_some_and(|i| i + 1 < teil.len()))
     }
 
     /// FX-Knöpfe der Kanäle rot, wenn dort ein Effekt an ist
@@ -2288,7 +2354,7 @@ impl App {
         let stil = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
         let mut r = RECT { left: 0, top: 0, right: self.p(breite), bottom: self.p(hoehe) };
         let _ = AdjustWindowRectEx(&mut r, stil, false, WINDOW_EX_STYLE(0));
-        let partner = self.geteilt.anzeige.partner.lock().unwrap().clone();
+        let (partner, weitere) = self.fern_name();
         let titel = if self.mp_fern {
             format!("Jamcenter – Mischpult der Gegenstelle „{partner}“ (du steuerst es)")
         } else if self.asio() {
@@ -2324,7 +2390,13 @@ impl App {
         if !self.mp_fern {
             self.schalter_in(fenster, "Monitor", (506, 19, 108, 26), ID_MP_MONITOR, self.geteilt.regler.monitor.load(Relaxed));
         }
-        let fern_text = if self.mp_fern { "← Mein Mischpult" } else { "Gegenstelle →" };
+        let fern_text = if !self.mp_fern {
+            "Gegenstelle →"
+        } else if weitere {
+            "Nächste Gegenstelle →"
+        } else {
+            "← Mein Mischpult"
+        };
         self.knopf_in(fenster, fern_text, (622, 17, 150, 28), ID_MP_FERN, if self.mp_fern { K_PRIMAER } else { K_GEWAEHLT }, self.font_fett);
         if breite > 1000 {
             let info = if self.mp_fern { "Änderungen gelten sofort bei der Gegenstelle." } else { "Mischung vor dem Verschicken – ohne zusätzliche Latenz. FX = Equalizer, Kompressor, Hall je Eingang." };
@@ -3011,7 +3083,7 @@ impl App {
 
     unsafe fn aufnahme_umschalten(&mut self) {
         if self.sitzung.is_none() {
-            hinweis(self.hwnd, "Erst verbinden: Die Aufnahme läuft auf dem Server und nimmt beide Räume zeitrichtig zusammen auf.");
+            hinweis(self.hwnd, "Erst verbinden: Die Aufnahme läuft auf dem Server und nimmt alle im Raum zeitrichtig zusammen auf.");
             return;
         }
         let Some(kennung) = self.aufnahme_kennung() else { return };
@@ -3233,7 +3305,7 @@ impl App {
                                 let _ = PostMessageW(HWND(h as _), WM_AU_FERTIG, WPARAM(0), LPARAM(0));
                             }
                         });
-                    } else if frage(fenster, &format!("Aufnahme vom {} wirklich löschen? Sie ist danach für beide Räume weg.", aufnahmen::anzeige_name(&e.datei))) {
+                    } else if frage(fenster, &format!("Aufnahme vom {} wirklich löschen? Sie ist danach für alle im Raum weg.", aufnahmen::anzeige_name(&e.datei))) {
                         self.anhoeren_stoppen();
                         if let Err(f) = aufnahmen::loeschen(&host, &kennung, &e.datei) {
                             hinweis(fenster, &format!("Löschen fehlgeschlagen: {f}"));
@@ -3802,7 +3874,7 @@ impl App {
         }
         // vergrößerbar/maximierbar: Bildschirmübertragungen in voller Auflösung ansehen
         let stil = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
-        let mut r = RECT { left: 0, top: 0, right: self.p(800), bottom: self.p(508) };
+        let mut r = RECT { left: 0, top: 0, right: self.p(800), bottom: self.p(506) };
         let _ = AdjustWindowRectEx(&mut r, stil, false, WINDOW_EX_STYLE(0));
         let Ok(fenster) = CreateWindowExW(
             WS_EX_CONTROLPARENT,
@@ -3842,7 +3914,10 @@ impl App {
         let fps_wahl = VIDEO_FPS.iter().position(|&f| f == self.einst.video_fps).unwrap_or(2);
         Self::eintraege(fps, &fps_namen, fps_wahl);
         let status = self.label_in(fenster, "", (620, 14, 168, 34), C_TEXT2, self.font_klein);
-        self.vf = Some(VideoFenster { hwnd: fenster, quelle, fps, kbit, status, flaeche: self.pr(16, 58, 768, 432), quellen });
+        self.label_in(fenster, "Zeigen", (16, 61, 56, 20), C_TEXT2, self.font);
+        let zeigen = self.auswahl_in(fenster, (74, 56, 240, 0), ID_VI_ZEIGEN, false);
+        Self::eintraege(zeigen, &["Automatisch (wer gerade sendet)".to_string()], 0);
+        self.vf = Some(VideoFenster { hwnd: fenster, quelle, fps, kbit, zeigen, zeigen_liste: Vec::new(), status, flaeche: self.pr(16, 96, 768, 394), quellen });
         self.video_neu = true;
         let _ = ShowWindow(fenster, SW_SHOW);
     }
@@ -3885,6 +3960,22 @@ impl App {
             let s = g.video_status.lock().unwrap().clone();
             if s.is_empty() { "Video startet …".into() } else { s }
         };
+        // Auswahl „Zeigen“ an die Gegenstellen anpassen
+        let teil = g.teilnehmer.lock().unwrap().clone();
+        if let Some(vf) = &mut self.vf {
+            let liste: Vec<u64> = teil.iter().map(|t| t.0).collect();
+            if liste != vf.zeigen_liste {
+                let wahl = g.video_wahl.load(Relaxed);
+                let mut namen = vec!["Automatisch (wer gerade sendet)".to_string()];
+                namen.extend(teil.iter().map(|t| t.1.clone()));
+                let pos = liste.iter().position(|s| *s == wahl).map(|p| p + 1).unwrap_or(0);
+                if pos == 0 {
+                    g.video_wahl.store(0, Relaxed);
+                }
+                Self::eintraege(vf.zeigen, &namen, pos);
+                vf.zeigen_liste = liste;
+            }
+        }
         let Some(vf) = &self.vf else { return };
         let (h, st, r) = (vf.hwnd, vf.status, vf.flaeche);
         self.text_setzen(st, &status);
@@ -3932,7 +4023,7 @@ impl App {
                 // Videofläche folgt der Fenstergröße
                 let mut c = RECT::default();
                 let _ = GetClientRect(fenster, &mut c);
-                let flaeche = RECT { left: self.p(16), top: self.p(58), right: (c.right - self.p(16)).max(self.p(120)), bottom: (c.bottom - self.p(16)).max(self.p(120)) };
+                let flaeche = RECT { left: self.p(16), top: self.p(96), right: (c.right - self.p(16)).max(self.p(120)), bottom: (c.bottom - self.p(16)).max(self.p(160)) };
                 if let Some(vf) = &mut self.vf {
                     vf.flaeche = flaeche;
                 }
@@ -3953,6 +4044,10 @@ impl App {
                         let k = SendMessageW(vf.quelle, CB_GETCURSEL, WPARAM(0), LPARAM(0)).0.max(0) as usize;
                         self.einst.video_quelle = vf.quellen.get(k).cloned().unwrap_or_default();
                         self.einst.speichern();
+                    } else if id == ID_VI_ZEIGEN {
+                        let k = SendMessageW(vf.zeigen, CB_GETCURSEL, WPARAM(0), LPARAM(0)).0.max(0) as usize;
+                        let wahl = if k == 0 { 0 } else { vf.zeigen_liste.get(k - 1).copied().unwrap_or(0) };
+                        self.geteilt.video_wahl.store(wahl, Relaxed);
                     } else if id == ID_VI_KBIT {
                         let k = SendMessageW(vf.kbit, CB_GETCURSEL, WPARAM(0), LPARAM(0)).0.max(0) as usize;
                         self.einst.video_kbit = VIDEO_KBIT.get(k).copied().unwrap_or(2000);
@@ -4155,7 +4250,7 @@ impl App {
         // RichEdit (Verlauf mit anklickbaren Links)
         let _ = windows::Win32::System::LibraryLoader::LoadLibraryW(w!("Msftedit.dll"));
         let stil = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
-        let mut r = RECT { left: 0, top: 0, right: self.p(620), bottom: self.p(500) };
+        let mut r = RECT { left: 0, top: 0, right: self.p(620), bottom: self.p(510) };
         let _ = AdjustWindowRectEx(&mut r, stil, false, WINDOW_EX_STYLE(0));
         let raum = self.einst.raum.trim().to_string();
         let titel = if raum.is_empty() { "Jamcenter – Chat".to_string() } else { format!("Jamcenter – Chat im Raum „{raum}“") };
@@ -4202,9 +4297,22 @@ impl App {
         self.label_in(fenster, "ONLINE", (448, 48, 152, 20), C_TEXT2, self.font_titel);
         let online = self.label_in(fenster, "", (448, 76, 152, 250), C_TEXT, self.font);
         let status = self.label_in(fenster, "", (448, 336, 152, 84), C_TEXT2, self.font_klein);
-        let eingabe = self.feld_in(fenster, "", (20, 436, 408, 34), ID_CH_EINGABE, false);
-        SendMessageW(eingabe, EM_LIMITTEXT, WPARAM(2000), LPARAM(0));
-        self.knopf_in(fenster, "Senden", (448, 436, 152, 34), ID_CH_SENDEN, K_PRIMAER, self.font_fett);
+        // mehrzeilig: Enter = senden, Umschalt+Enter = neue Zeile, eingefügte Zeilen bleiben erhalten
+        let eingabe = self.ctl_in(
+            fenster,
+            w!("EDIT"),
+            "",
+            WS_TABSTOP.0 | (ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN) as u32 | WS_VSCROLL.0,
+            WS_EX_CLIENTEDGE,
+            (20, 430, 408, 64),
+            ID_CH_EINGABE,
+            self.font,
+        );
+        let _ = SetWindowTheme(eingabe, w!("DarkMode_Explorer"), PCWSTR::null());
+        let _ = SetWindowSubclass(eingabe, Some(chat_eingabe_proc), 1, 0);
+        SendMessageW(eingabe, EM_LIMITTEXT, WPARAM(8000), LPARAM(0));
+        self.knopf_in(fenster, "Senden", (448, 430, 152, 34), ID_CH_SENDEN, K_PRIMAER, self.font_fett);
+        self.label_in(fenster, "Umschalt+Enter = neue Zeile", (448, 468, 160, 20), C_TEXT2, self.font_klein);
         let _ = ShowWindow(fenster, SW_SHOW);
         let _ = SetFocus(eingabe);
         self.ch = Some(ChatFenster { hwnd: fenster, verlauf, eingabe, online, status, gezeigt: 0 });
@@ -4221,7 +4329,7 @@ impl App {
     unsafe fn chat_senden(&mut self) {
         let Some(ch) = &self.ch else { return };
         let eingabe = ch.eingabe;
-        let text = text_von(eingabe).trim().to_string();
+        let text = text_von(eingabe).replace("\r\n", "\n").trim().to_string();
         if text.is_empty() {
             return;
         }
@@ -4522,6 +4630,25 @@ unsafe fn dunkle_titelleiste(h: HWND) {
     let _ = DwmSetWindowAttribute(h, DWMWA_CAPTION_COLOR, &farbe as *const _ as _, 4);
 }
 
+/// Chat-Eingabe: Enter schickt ab, Umschalt+Enter macht eine neue Zeile
+unsafe extern "system" fn chat_eingabe_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _id: usize, _d: usize) -> LRESULT {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_RETURN, VK_SHIFT};
+    let umschalt = GetKeyState(VK_SHIFT.0 as i32) < 0;
+    match msg {
+        // Enter selbst behandeln (sonst macht IsDialogMessage daraus „OK“)
+        WM_GETDLGCODE => return LRESULT(DefSubclassProc(h, msg, wp, lp).0 | DLGC_WANTALLKEYS as isize),
+        WM_KEYDOWN if wp.0 == VK_RETURN.0 as usize && !umschalt => {
+            if let Ok(e) = GetParent(h) {
+                let _ = PostMessageW(e, WM_COMMAND, WPARAM(ID_CH_SENDEN as usize), LPARAM(0));
+            }
+            return LRESULT(0);
+        }
+        WM_CHAR if wp.0 == 13 && !umschalt => return LRESULT(0),
+        _ => {}
+    }
+    DefSubclassProc(h, msg, wp, lp)
+}
+
 /// Schriftformat für die Auswahl (bzw. alles) im Chatverlauf setzen
 unsafe fn chat_format(h: HWND, farbe: u32, fett: bool, wo: u32) {
     use windows::Win32::UI::Controls::RichEdit::*;
@@ -4791,6 +4918,8 @@ pub fn ausfuehren() {
             video_bild_t: None,
             video_neu: false,
             mp_fern: false,
+            fern_sitzung: 0,
+            fern_staende: std::collections::HashMap::new(),
             fern: Arc::new(Geteilt::neu()),
             fern_namen: Vec::new(),
             fern_text: String::new(),
