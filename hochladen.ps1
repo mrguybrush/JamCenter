@@ -65,7 +65,8 @@ if (-not $NurRelay) {
         Copy-Item "$PSScriptRoot\target\release\jamcenter.exe" "$Rel\Jamcenter.exe" -Force
         $Sha = (Get-FileHash "$Rel\Jamcenter.exe" -Algorithm SHA256).Hash.ToLower()
         $Notiz = "Windows-Programm Jamcenter $Version (ohne voreingestellten Server: im Feld Server die Adresse eintragen).`n`nSHA-256: $Sha"
-        & gh release view "v$Version" *> $null
+        # über cmd, damit die Fehlerausgabe von gh unter ErrorActionPreference=Stop nicht abbricht
+        cmd /c "gh release view v$Version >nul 2>&1"
         if ($LASTEXITCODE -eq 0) {
             & gh release upload "v$Version" "$Rel\Jamcenter.exe" --clobber
         } else {

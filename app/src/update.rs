@@ -3,7 +3,8 @@
 
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
-use windows::core::HSTRING;
+use windows::core::{HSTRING, PCWSTR};
+use windows::Win32::Networking::WinHttp::*;
 
 pub const REPO: &str = "mrguybrush/JamCenter";
 /// Name der Programmdatei im Release
@@ -16,10 +17,66 @@ pub struct Neu {
     pub sha256: Option<String>,
 }
 
+/// HTTPS-Abruf mit WinHTTP (folgt Weiterleitungen, z. B. von GitHub zum Datei-Server)
+fn holen(url: &str) -> Result<Vec<u8>, String> {
+    let rest = url.strip_prefix("https://").ok_or("nur https")?;
+    let (host, pfad) = rest.split_once('/').map(|(h, p)| (h, format!("/{p}"))).unwrap_or((rest, "/".into()));
+    unsafe {
+        let sitzung = WinHttpOpen(&HSTRING::from(format!("Jamcenter/{}", env!("CARGO_PKG_VERSION"))), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, PCWSTR::null(), PCWSTR::null(), 0);
+        if sitzung.is_null() {
+            return Err("WinHTTP nicht verfügbar".into());
+        }
+        let ergebnis = (|| -> Result<Vec<u8>, String> {
+            let verbindung = WinHttpConnect(sitzung, &HSTRING::from(host), 443, 0);
+            if verbindung.is_null() {
+                return Err(format!("{host} nicht erreichbar"));
+            }
+            let anfrage = WinHttpOpenRequest(verbindung, &HSTRING::from("GET"), &HSTRING::from(pfad), PCWSTR::null(), PCWSTR::null(), std::ptr::null(), WINHTTP_FLAG_SECURE);
+            let aus = (|| -> Result<Vec<u8>, String> {
+                if anfrage.is_null() {
+                    return Err("Anfrage".into());
+                }
+                let kopf: Vec<u16> = "Accept: */*\r\n".encode_utf16().collect();
+                WinHttpSendRequest(anfrage, Some(&kopf), None, 0, 0, 0).map_err(|e| format!("Download fehlgeschlagen: {}", e.message()))?;
+                WinHttpReceiveResponse(anfrage, std::ptr::null_mut()).map_err(|e| format!("Download fehlgeschlagen: {}", e.message()))?;
+                let mut status = 0u32;
+                let mut laenge = 4u32;
+                let _ = WinHttpQueryHeaders(anfrage, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, PCWSTR::null(), Some(&mut status as *mut u32 as _), &mut laenge, std::ptr::null_mut());
+                if status != 200 {
+                    return Err(format!("Server antwortet mit {status}"));
+                }
+                let mut daten = Vec::new();
+                loop {
+                    let mut n = 0u32;
+                    WinHttpQueryDataAvailable(anfrage, &mut n).map_err(|e| e.message().to_string())?;
+                    if n == 0 {
+                        break;
+                    }
+                    let alt = daten.len();
+                    daten.resize(alt + n as usize, 0);
+                    let mut gelesen = 0u32;
+                    WinHttpReadData(anfrage, daten[alt..].as_mut_ptr() as _, n, &mut gelesen).map_err(|e| e.message().to_string())?;
+                    daten.truncate(alt + gelesen as usize);
+                    if daten.len() > 200_000_000 {
+                        return Err("Datei zu groß".into());
+                    }
+                }
+                Ok(daten)
+            })();
+            if !anfrage.is_null() {
+                let _ = WinHttpCloseHandle(anfrage);
+            }
+            let _ = WinHttpCloseHandle(verbindung);
+            aus
+        })();
+        let _ = WinHttpCloseHandle(sitzung);
+        ergebnis
+    }
+}
+
 fn laden(url: &str, ziel: &Path) -> Result<(), String> {
-    let _ = std::fs::remove_file(ziel);
-    unsafe { windows::Win32::System::Com::Urlmon::URLDownloadToFileW(None, &HSTRING::from(url), &HSTRING::from(ziel.as_os_str()), 0, None) }
-        .map_err(|e| format!("Download fehlgeschlagen: {}", e.message()))
+    let daten = holen(url)?;
+    std::fs::write(ziel, daten).map_err(|e| e.to_string())
 }
 
 /// Versionsnummer als Zahlen (v1.9.3 -> [1, 9, 3])
@@ -79,10 +136,17 @@ pub fn pruefen() -> Result<Option<Neu>, String> {
 }
 
 /// Prüfwerkzeug: `--update` zeigt das neueste Release (auch wenn es nicht neuer ist)
-pub fn probe() {
+pub fn probe(args: &[String]) {
     let datei = std::env::temp_dir().join("jamcenter_release.json");
     match laden(&format!("https://api.github.com/repos/{REPO}/releases/latest"), &datei).and_then(|_| std::fs::read_to_string(&datei).map_err(|e| e.to_string())) {
-        Ok(json) => println!("neuestes Release: {:?} (diese Version {})", auswerten(&json), env!("CARGO_PKG_VERSION")),
+        Ok(json) => {
+            let neu = auswerten(&json);
+            println!("neuestes Release: {neu:?} (diese Version {})", env!("CARGO_PKG_VERSION"));
+            // `--update installieren`: diese exe durch das neueste Release ersetzen (zum Prüfen des Austauschs)
+            if let (Some(n), Some("installieren")) = (neu, args.first().map(|s| s.as_str())) {
+                println!("Installieren: {:?}", installieren(&n, &std::env::temp_dir()));
+            }
+        }
         Err(e) => println!("Fehler: {e}"),
     }
 }

@@ -37,7 +37,7 @@ features = [
   "Win32_System_Time",
   "Win32_Media_MediaFoundation",
   "Win32_Graphics_Imaging",
-  "Win32_System_Com_Urlmon",
+  "Win32_Networking_WinHttp",
   "Win32_Graphics_Direct3D11",
   "Win32_Graphics_Direct3D",
   "Win32_Graphics_Dxgi",

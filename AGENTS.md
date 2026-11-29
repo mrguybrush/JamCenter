@@ -111,7 +111,7 @@ Einstellungen `%APPDATA%\Jamcenter\` (`einstellungen.txt`, Passwort per DPAPI; a
   Prüfen: `jamcenter --video kamera|bildschirm|h264 [sek]` (speichert %TEMP%\jamcenter_video.jpg). Weitere Quellen haben eigenen Exklusiv-Schalter
   (`zusatz_exklusiv`; ASIO ist immer exklusiv, dort fehlt der Hauptschalter).
 - **Update** (1.10.0, `app/src/update.rs`, Knopf in der Fußzeile, Prüfung still beim Start): GitHub-API `releases/latest` von mrguybrush/JamCenter
-  (URLDownloadToFileW), Asset `Jamcenter.exe`, Prüfsumme aus dem `digest` des Assets; laufende exe wird zu `….alt` umbenannt, neue an ihre Stelle,
+  (WinHTTP – URLDownloadToFileW scheiterte an GitHubs Weiterleitung zum Datei-Server), Asset `Jamcenter.exe`, Prüfsumme aus dem `digest` des Assets; laufende exe wird zu `….alt` umbenannt, neue an ihre Stelle,
   Neustart (`.alt` räumt der nächste Start weg); ohne Schreibrecht landet sie in Downloads. Releases legt `hochladen.ps1` an (Fassung OHNE
   Serveradresse, damit die Schuladresse nicht öffentlich wird; `-OhneRelease` zum Weglassen); der eigene Download bekommt die Fassung mit Vorgabe.
   Gespeicherte Server bleiben beim Update erhalten. Prüfen: `jamcenter --update`.
