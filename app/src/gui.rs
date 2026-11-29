@@ -52,6 +52,7 @@ const ID_M_BPM: i32 = 132;
 const ID_M_TAKT: i32 = 133;
 const ID_M_KLANG: i32 = 134;
 const ID_M_LAUT: i32 = 135;
+const ID_M_BPM_FELD: i32 = 136;
 const ID_REDUNDANZ: i32 = 140;
 const ID_SCHUTZ: i32 = 141;
 const ID_AUTO: i32 = 142;
@@ -63,6 +64,9 @@ const ID_AUFNAHMEN: i32 = 153;
 const ID_AUFN_METRONOM: i32 = 154;
 const ID_QUELLEN: i32 = 155;
 const ID_CHAT: i32 = 156;
+const ID_STIMM: i32 = 157;
+const ID_ST_KANAL: i32 = 4100;
+const ID_MP_MONITOR: i32 = 903;
 // Chatfenster
 const ID_CH_VERLAUF: i32 = 4000;
 const ID_CH_EINGABE: i32 = 4001;
@@ -901,6 +905,18 @@ struct Anleitung {
     hwnd: HWND,
 }
 
+/// Stimmgerät
+struct StimmFenster {
+    hwnd: HWND,
+    kanal: HWND,
+    flaeche: RECT,
+    font_note: HFONT,
+    /// geglättete Frequenz und Anzeige (Hz, Name, Oktave, Cent)
+    glatt: f32,
+    anzeige: Option<(f32, &'static str, i32, f32)>,
+    ohne_ton: u32,
+}
+
 /// Chatfenster des Raums
 struct ChatFenster {
     hwnd: HWND,
@@ -992,6 +1008,8 @@ struct App {
     al: Option<Anleitung>,
     /// Chat: Fenster, Knopf im Kopf, gelesene Nachrichten, Stand (Generation) des Chats
     ch: Option<ChatFenster>,
+    st: Option<StimmFenster>,
+    stimm_knopf: HWND,
     chat_knopf: HWND,
     chat_gelesen: usize,
     chat_gen: u32,
@@ -1103,6 +1121,7 @@ impl App {
         let anl = self.knopf_in(h, "Eigener Server …", (744, 14, 160, 30), ID_ANLEITUNG, 0, f);
         let _ = anl;
         self.chat_knopf = self.knopf_in(h, "Chat", (628, 14, 108, 30), ID_CHAT, 0, f);
+        self.stimm_knopf = self.knopf_in(h, "Stimmgerät", (512, 14, 108, 30), ID_STIMM, 0, f);
 
         // Karte VERBINDUNG
         self.karten.push((self.pr(16, 64, 440, 176), "VERBINDUNG"));
@@ -1135,7 +1154,7 @@ impl App {
         let stumm = self.schalter_in(h, "Stumm", (112, 381, 110, 24), ID_STUMM, false);
         let stereo = self.schalter_in(h, "Stereo senden", (232, 381, 200, 24), ID_STEREO, e.stereo);
         // weitere Eingänge: zweites Interface, Windows-Ton (Sequencer, Player …), Loopback
-        self.knopf_in(h, "Weitere Quellen …", (112, 413, 150, 28), ID_QUELLEN, 0, f);
+        self.knopf_in(h, "+ Weitere Quellen …", (112, 413, 150, 28), ID_QUELLEN, K_GEWAEHLT, self.font_fett);
         let quellen_info = self.label_in(h, "", (270, 413, 176, 30), grau, fk);
         self.label_in(h, "Ausgang", (32, 463, 76, 20), grau, f);
         let ausgang = self.auswahl_in(h, (112, 459, 328, 0), ID_AUSGANG, false);
@@ -1149,7 +1168,12 @@ impl App {
         // Karte METRONOM
         self.karten.push((self.pr(472, 64, 432, 176), "METRONOM"));
         let m_an = self.schalter_in(h, "an", (488, 95, 64, 26), ID_M_AN, false);
-        let m_bpm_wert = self.label_in(h, "100 BPM", (560, 90, 160, 34), C_TEXT, self.font_gross);
+        // Tempo direkt eintippen (Enter oder Feld verlassen = übernehmen)
+        let m_bpm_wert = self.feld_in(h, "100", (560, 90, 76, 34), ID_M_BPM_FELD, false);
+        SendMessageW(m_bpm_wert, WM_SETFONT, WPARAM(self.font_gross.0 as usize), LPARAM(1));
+        SendMessageW(m_bpm_wert, EM_LIMITTEXT, WPARAM(5), LPARAM(0));
+        let _ = SetWindowPos(m_bpm_wert, HWND::default(), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
+        self.label_in(h, "BPM", (642, 90, 70, 34), C_TEXT, self.font_gross);
         let m_tap = self.knopf_in(h, "TAP", (808, 93, 80, 30), ID_M_TAP, K_GEWAEHLT, self.font_fett);
         let m_bpm = self.regler_in(h, (484, 128, 408, 26), ID_M_BPM, 30, 240, 100, false);
         let m_takt = self.auswahl_in(h, (488, 162, 118, 0), ID_M_TAKT, false);
@@ -1451,7 +1475,31 @@ impl App {
         schalter_setzen(h_an, an);
         SendMessageW(h_bpm, TBM_SETPOS, WPARAM(1), LPARAM(bpm as isize));
         SendMessageW(h_takt, CB_SETCURSEL, WPARAM(takt - 1), LPARAM(0));
-        self.text_setzen(h_wert, &format!("{bpm} BPM"));
+        if GetFocus() != h_wert {
+            self.text_setzen(h_wert, &format!("{bpm}"));
+        }
+    }
+
+    /// Eingetipptes Tempo übernehmen
+    unsafe fn bpm_eingabe(&mut self) {
+        let (h_bpm, h_wert) = {
+            let c = self.c.as_ref().unwrap();
+            (c.m_bpm, c.m_bpm_wert)
+        };
+        let alt = SendMessageW(h_bpm, TBM_GETPOS, WPARAM(0), LPARAM(0)).0 as i32;
+        let text = text_von(h_wert).trim().replace(',', ".");
+        let bpm = match text.parse::<f32>() {
+            Ok(b) if b.is_finite() => b.round().clamp(30.0, 240.0) as i32,
+            _ => alt,
+        };
+        let _ = SetWindowTextW(h_wert, &HSTRING::from(bpm.to_string()));
+        self.texte.insert(h_wert.0 as isize, bpm.to_string());
+        if bpm != alt {
+            SendMessageW(h_bpm, TBM_SETPOS, WPARAM(1), LPARAM(bpm as isize));
+            if self.sitzung.is_some() {
+                self.metronom_wunsch();
+            }
+        }
     }
 
     /// Metronom-Einstellung an den Server schicken (gilt für beide Räume)
@@ -1493,7 +1541,7 @@ impl App {
             (c.m_bpm, c.m_bpm_wert)
         };
         SendMessageW(h_bpm, TBM_SETPOS, WPARAM(1), LPARAM(bpm as isize));
-        self.text_setzen(h_wert, &format!("{bpm} BPM"));
+        self.text_setzen(h_wert, &format!("{bpm}"));
         if self.sitzung.is_some() && self.taps.len() >= 3 {
             self.metronom_wunsch();
         }
@@ -1503,6 +1551,9 @@ impl App {
     unsafe fn befehl(&mut self, id: i32, code: u32, h: HWND) {
         let g = self.geteilt.clone();
         match id {
+            // Enter im Tempo-Feld: Tempo übernehmen (nicht verbinden)
+            1 if GetFocus() == self.c.as_ref().map_or(HWND::default(), |c| c.m_bpm_wert) => self.bpm_eingabe(),
+            ID_M_BPM_FELD if code == EN_KILLFOCUS => self.bpm_eingabe(),
             ID_VERBINDEN | 1 if code == BN_CLICKED => {
                 if self.sitzung.is_some() {
                     self.trennen();
@@ -1513,6 +1564,13 @@ impl App {
             ID_ANLEITUNG if code == BN_CLICKED => self.anleitung_oeffnen(),
             ID_AUFNAHMEN if code == BN_CLICKED => self.aufnahmen_oeffnen(),
             ID_CHAT if code == BN_CLICKED => self.chat_oeffnen(),
+            ID_STIMM if code == BN_CLICKED => {
+                if self.st.is_some() {
+                    self.stimm_schliessen();
+                } else {
+                    self.stimm_oeffnen();
+                }
+            }
             ID_QUELLEN if code == BN_CLICKED => self.quellen_oeffnen(),
             ID_AUFNAHME if code == BN_CLICKED => self.aufnahme_umschalten(),
             ID_AUFN_METRONOM => {
@@ -1674,7 +1732,7 @@ impl App {
         let g = self.geteilt.clone();
         let r = &g.regler;
         if h == m_bpm {
-            self.text_setzen(m_bpm_wert, &format!("{} BPM", pos as i32));
+            self.text_setzen(m_bpm_wert, &format!("{}", pos as i32));
             if code == TB_ENDTRACK {
                 self.metronom_wunsch();
             }
@@ -1702,6 +1760,9 @@ impl App {
         self.spur_takt();
         self.anhoeren_takt();
         self.chat_takt();
+        if self.takt % 2 == 0 {
+            self.stimm_takt();
+        }
         let g = self.geteilt.clone();
         let a = &g.anzeige;
         self.anz_ein = a.pegel_ein.nehmen().max(self.anz_ein * 0.82);
@@ -1728,6 +1789,9 @@ impl App {
             self.m_schlag = schlag;
             self.m_takt_anz = takt;
             let _ = InvalidateRect(self.hwnd, Some(&self.m_punkte), false);
+        }
+        if self.sitzung.is_some() && self.mp.as_ref().is_some_and(|mp| *a.kanal_namen.lock().unwrap() != mp.namen && !a.kanal_namen.lock().unwrap().is_empty()) {
+            self.mischpult_neu_aufbauen();
         }
         if let Some(mp) = &mut self.mp {
             for (i, anz) in mp.anz.iter_mut().enumerate() {
@@ -1950,6 +2014,24 @@ impl App {
         }
     }
 
+    /// Mischpult mit den aktuellen Kanälen neu aufbauen, an derselben Stelle
+    unsafe fn mischpult_neu_aufbauen(&mut self) {
+        let Some(mp) = &self.mp else { return };
+        let mut r = RECT::default();
+        let _ = GetWindowRect(mp.hwnd, &mut r);
+        let effekt = self.ef.as_ref().map(|e| e.kanal);
+        self.mischpult_schliessen();
+        self.mischpult_oeffnen();
+        if let Some(mp) = &self.mp {
+            let _ = SetWindowPos(mp.hwnd, HWND::default(), r.left, r.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        if let Some(c) = effekt {
+            if c < self.mp.as_ref().map_or(0, |m| m.namen.len()) {
+                self.effekte_oeffnen(c);
+            }
+        }
+    }
+
     unsafe fn mischpult_geaendert(&mut self) {
         self.geteilt.regler.kanaele_vorgabe.store(false, Relaxed);
         self.einst.kanaele_merken(&self.geteilt);
@@ -2057,7 +2139,9 @@ impl App {
         let preset = self.auswahl_in(fenster, (80, 18, 220, 0), ID_PRESET, true);
         self.knopf_in(fenster, "Speichern", (308, 17, 96, 28), ID_PRESET_SPEICHERN, K_GEWAEHLT, f);
         self.knopf_in(fenster, "Löschen", (410, 17, 84, 28), ID_PRESET_LOESCHEN, 0, f);
-        self.label_in(fenster, "Mischung vor dem Verschicken – ohne zusätzliche Latenz. FX = Equalizer, Kompressor, Hall je Eingang.", (520, 14, breite - 536, 34), C_TEXT2, fk);
+        // Monitor: die eigene Sendemischung im eigenen Ausgang hören
+        self.schalter_in(fenster, "Monitor", (510, 19, 112, 26), ID_MP_MONITOR, g.regler.monitor.load(Relaxed));
+        self.label_in(fenster, "Mischung vor dem Verschicken – ohne zusätzliche Latenz. FX = Equalizer, Kompressor, Hall je Eingang.", (632, 14, breite - 648, 34), C_TEXT2, fk);
         let stereo = g.regler.stereo.load(Relaxed);
         let mut streifen = Vec::new();
         let mut meter = Vec::new();
@@ -2124,6 +2208,10 @@ impl App {
                 let id = (wp.0 & 0xFFFF) as i32;
                 let code = ((wp.0 >> 16) & 0xFFFF) as u32;
                 let h = HWND(lp.0 as _);
+                if id == ID_MP_MONITOR {
+                    r.monitor.store(schalter(h), Relaxed);
+                    return Some(LRESULT(0));
+                }
                 if id >= MP_ID {
                     let c = ((id - MP_ID) / 8) as usize;
                     match (id - MP_ID) % 8 {
@@ -3331,17 +3419,46 @@ impl App {
         if neu == q.alt {
             return;
         }
+        let g = self.geteilt.clone();
+        let haupt = g.anzeige.haupt_kanaele.load(Relaxed) as usize;
+        let alt_namen = g.zusatz_namen.lock().unwrap().clone();
+        // bisherige Einstellungen der Zusatzkanäle (nach Name), Hauptkanäle bleiben unangetastet
+        let alt: Vec<(String, String)> = alt_namen.iter().enumerate().filter(|(j, _)| haupt + j < MAX_KANAELE).map(|(j, (n, _))| (n.clone(), gemeinsam::kanal_text(&g, haupt + j))).collect();
         self.einst.zusatz = neu;
         self.zusatz_anwenden();
-        // eigene Mischung je Quellen-Kombination
-        self.geteilt.regler.kanaele_vorgabe.store(false, Relaxed);
-        self.einst.kanaele_anwenden(&self.geteilt);
-        self.einst.speichern();
-        // Mischpult zeigt sonst alte Kanäle
-        if self.mp.is_some() {
-            self.mischpult_schliessen();
+        if haupt > 0 {
+            let neu_namen = g.zusatz_namen.lock().unwrap().clone();
+            let mut namen: Vec<String> = g.anzeige.kanal_namen.lock().unwrap().iter().take(haupt).cloned().collect();
+            for (j, (name, pan)) in neu_namen.iter().enumerate() {
+                let k = haupt + j;
+                if k >= MAX_KANAELE {
+                    break;
+                }
+                match alt.iter().find(|(n, _)| n == name) {
+                    Some((_, text)) => gemeinsam::kanal_setzen(&g, k, text),
+                    None => {
+                        // neue Quelle: an, volle Lautstärke
+                        gemeinsam::kanal_neutral(&g, k, true, 0.0);
+                        g.regler.kanal_pan[k].set(*pan);
+                    }
+                }
+                namen.push(name.clone());
+            }
+            for k in (haupt + neu_namen.len()).min(MAX_KANAELE)..MAX_KANAELE {
+                gemeinsam::kanal_neutral(&g, k, false, 0.0);
+            }
+            g.anzeige.kanal_anzahl.store(namen.len() as u32, Relaxed);
+            *g.anzeige.kanal_namen.lock().unwrap() = namen;
+            // keine Vorgabe-Mischung beim Neustart (die schaltet Eingänge ab)
+            g.regler.kanaele_vorgabe.store(false, Relaxed);
+            self.einst.kanaele_merken(&g);
         }
+        self.einst.speichern();
         self.neu_starten();
+        // Mischpult bleibt offen und zeigt die neuen Kanäle
+        if self.mp.is_some() {
+            self.mischpult_neu_aufbauen();
+        }
     }
 
     unsafe fn quellen_nachricht(&mut self, msg: u32, wp: WPARAM) -> Option<LRESULT> {
@@ -3362,6 +3479,157 @@ impl App {
             }
             WM_CLOSE => {
                 self.quellen_schliessen();
+                Some(LRESULT(0))
+            }
+            _ => None,
+        }
+    }
+
+    // ------------------------------------------------------------ Stimmgerät
+    unsafe fn stimm_oeffnen(&mut self) {
+        if let Some(st) = &self.st {
+            let _ = SetForegroundWindow(st.hwnd);
+            return;
+        }
+        let stil = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
+        let mut r = RECT { left: 0, top: 0, right: self.p(460), bottom: self.p(300) };
+        let _ = AdjustWindowRectEx(&mut r, stil, false, WINDOW_EX_STYLE(0));
+        let Ok(fenster) = CreateWindowExW(
+            WS_EX_CONTROLPARENT,
+            w!("JamcenterStimmen"),
+            w!("Jamcenter – Stimmgerät"),
+            stil,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            r.right - r.left,
+            r.bottom - r.top,
+            self.hwnd,
+            HMENU::default(),
+            self.hinst,
+            None,
+        ) else {
+            return;
+        };
+        dunkle_titelleiste(fenster);
+        self.label_in(fenster, "Eingang", (20, 21, 70, 20), C_TEXT2, self.font);
+        let kanal = self.auswahl_in(fenster, (92, 16, 348, 0), ID_ST_KANAL, false);
+        let mut namen = vec!["Summe (alles, was du sendest)".to_string()];
+        namen.extend(self.geteilt.anzeige.kanal_namen.lock().unwrap().iter().enumerate().map(|(i, n)| format!("{} {n}", i + 1)));
+        Self::eintraege(kanal, &namen, 0);
+        self.geteilt.anzeige.stimm_kanal.store(gemeinsam::STIMM_SUMME, Relaxed);
+        let font_note = CreateFontW(-((40.0 * GetDpiForSystem().max(96) as f32) / 72.0) as i32, 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 5, 0, w!("Segoe UI Semibold"));
+        self.st = Some(StimmFenster { hwnd: fenster, kanal, flaeche: self.pr(20, 58, 420, 226), font_note, glatt: 0.0, anzeige: None, ohne_ton: 99 });
+        art_setzen(self.stimm_knopf, K_GEWAEHLT, true);
+        let _ = InvalidateRect(self.stimm_knopf, None, false);
+        let _ = ShowWindow(fenster, SW_SHOW);
+    }
+
+    unsafe fn stimm_schliessen(&mut self) {
+        if let Some(st) = self.st.take() {
+            let _ = DestroyWindow(st.hwnd);
+            let _ = DeleteObject(st.font_note);
+        }
+        self.geteilt.anzeige.stimm_kanal.store(u32::MAX, Relaxed);
+        art_setzen(self.stimm_knopf, K_GEWAEHLT, false);
+        let _ = InvalidateRect(self.stimm_knopf, None, false);
+    }
+
+    /// Tonhöhe bestimmen und anzeigen (alle 80 ms)
+    unsafe fn stimm_takt(&mut self) {
+        let Some(st) = &mut self.st else { return };
+        let g = &self.geteilt;
+        let rate = g.anzeige.stimm_rate.load(Relaxed) as f32;
+        let x = g.stimm_lesen(4096);
+        let alt = st.anzeige;
+        match crate::stimmen::tonhoehe(&x, rate).filter(|t| t.1 > 0.85) {
+            Some((f, _)) => {
+                st.glatt = if st.glatt > 0.0 && (f / st.glatt - 1.0).abs() < 0.03 { 0.7 * st.glatt + 0.3 * f } else { f };
+                let (name, oktave, cent) = crate::stimmen::note(st.glatt, 440.0);
+                st.anzeige = Some((st.glatt, name, oktave, cent));
+                st.ohne_ton = 0;
+            }
+            None => {
+                st.ohne_ton += 1;
+                // Anzeige noch kurz stehen lassen (ausklingende Saite)
+                if st.ohne_ton > 12 {
+                    st.anzeige = None;
+                    st.glatt = 0.0;
+                }
+            }
+        }
+        if alt != st.anzeige || st.ohne_ton == 13 {
+            let _ = InvalidateRect(st.hwnd, Some(&st.flaeche), false);
+        }
+    }
+
+    unsafe fn stimm_malen(&self, hdc: HDC) {
+        let Some(st) = &self.st else { return };
+        let r = st.flaeche;
+        let verbunden = self.sitzung.is_some();
+        gepuffert(hdc, &r, |dc| {
+            fuellen(dc, &r, C_FELD);
+            let b = r.right - r.left;
+            let mitte = r.left + b / 2;
+            let skala_y = r.top + self.p(150);
+            let halb = b / 2 - self.p(24);
+            // Skala −50 … +50 Cent
+            for k in -5..=5 {
+                let x = mitte + halb * k / 5;
+                let lang = if k == 0 { self.p(22) } else if k % 5 == 0 { self.p(14) } else { self.p(9) };
+                fuellen(dc, &RECT { left: x - self.p(1), top: skala_y - lang, right: x + self.p(1), bottom: skala_y }, if k == 0 { C_TEXT } else { C_RAND });
+            }
+            fuellen(dc, &RECT { left: mitte - halb, top: skala_y, right: mitte + halb, bottom: skala_y + self.p(2) }, C_RAND);
+            let alt = SelectObject(dc, HGDIOBJ(self.font_klein.0));
+            text_zeichnen(dc, "−50", &RECT { left: mitte - halb - self.p(20), top: skala_y + self.p(6), right: mitte - halb + self.p(20), bottom: skala_y + self.p(22) }, C_TEXT2, DT_CENTER | DT_SINGLELINE);
+            text_zeichnen(dc, "+50", &RECT { left: mitte + halb - self.p(20), top: skala_y + self.p(6), right: mitte + halb + self.p(20), bottom: skala_y + self.p(22) }, C_TEXT2, DT_CENTER | DT_SINGLELINE);
+            SelectObject(dc, alt);
+            match st.anzeige {
+                Some((f, name, oktave, cent)) => {
+                    let farbe = if cent.abs() < 5.0 { C_GRUEN } else if cent.abs() < 15.0 { C_GELB } else { C_ROT };
+                    let x = mitte + (halb as f32 * (cent / 50.0).clamp(-1.0, 1.0)) as i32;
+                    fuellen(dc, &RECT { left: x - self.p(3), top: skala_y - self.p(40), right: x + self.p(3), bottom: skala_y + self.p(2) }, farbe);
+                    let alt = SelectObject(dc, HGDIOBJ(st.font_note.0));
+                    text_zeichnen(dc, &format!("{name}{oktave}"), &RECT { left: r.left, top: r.top + self.p(16), right: r.right, bottom: r.top + self.p(84) }, if cent.abs() < 5.0 { C_GRUEN } else { C_TEXT }, DT_CENTER | DT_SINGLELINE);
+                    SelectObject(dc, HGDIOBJ(self.font.0));
+                    let t = format!("{} Hz   {:+.0} Cent   ({})", komma(f, 1), cent, if cent.abs() < 5.0 { "stimmt" } else if cent < 0.0 { "zu tief" } else { "zu hoch" });
+                    text_zeichnen(dc, &t, &RECT { left: r.left, top: skala_y + self.p(34), right: r.right, bottom: skala_y + self.p(58) }, C_TEXT2, DT_CENTER | DT_SINGLELINE);
+                    SelectObject(dc, alt);
+                }
+                None => {
+                    let alt = SelectObject(dc, HGDIOBJ(self.font.0));
+                    let t = if verbunden { "Spiel einen einzelnen Ton …" } else { "Das Stimmgerät hört den Eingang, sobald du verbunden bist." };
+                    text_zeichnen(dc, t, &RECT { left: r.left, top: r.top + self.p(40), right: r.right, bottom: r.top + self.p(70) }, C_TEXT2, DT_CENTER | DT_SINGLELINE);
+                    text_zeichnen(dc, "Kammerton A = 440 Hz", &RECT { left: r.left, top: skala_y + self.p(34), right: r.right, bottom: skala_y + self.p(58) }, C_TEXT2, DT_CENTER | DT_SINGLELINE);
+                    SelectObject(dc, alt);
+                }
+            }
+        });
+    }
+
+    unsafe fn stimm_nachricht(&mut self, msg: u32, wp: WPARAM) -> Option<LRESULT> {
+        let fenster = self.st.as_ref()?.hwnd;
+        match msg {
+            WM_COMMAND => {
+                let id = (wp.0 & 0xFFFF) as i32;
+                let code = ((wp.0 >> 16) & 0xFFFF) as u32;
+                if id == ID_ST_KANAL && code == CBN_SELCHANGE {
+                    let k = SendMessageW(self.st.as_ref()?.kanal, CB_GETCURSEL, WPARAM(0), LPARAM(0)).0;
+                    let wahl = if k <= 0 { gemeinsam::STIMM_SUMME } else { (k - 1) as u32 };
+                    self.geteilt.anzeige.stimm_kanal.store(wahl, Relaxed);
+                }
+                Some(LRESULT(0))
+            }
+            WM_PAINT => {
+                let mut ps = PAINTSTRUCT::default();
+                let hdc = BeginPaint(fenster, &mut ps);
+                fuellen(hdc, &ps.rcPaint, C_KARTE);
+                self.stimm_malen(hdc);
+                let _ = EndPaint(fenster, &ps);
+                Some(LRESULT(0))
+            }
+            WM_ERASEBKGND => Some(LRESULT(1)),
+            WM_CLOSE => {
+                self.stimm_schliessen();
                 Some(LRESULT(0))
             }
             _ => None,
@@ -3873,6 +4141,8 @@ extern "system" fn fensterfunktion(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 app.anleitung_nachricht(msg, wp)
             } else if app.ch.as_ref().is_some_and(|m| m.hwnd == hwnd) {
                 app.chat_nachricht(msg, wp, lp)
+            } else if app.st.as_ref().is_some_and(|m| m.hwnd == hwnd) {
+                app.stimm_nachricht(msg, wp)
             } else {
                 None
             }
@@ -3913,6 +4183,7 @@ pub fn ausfuehren() {
         RegisterClassExW(&WNDCLASSEXW { lpszClassName: w!("JamcenterAufnahmen"), ..wc });
         RegisterClassExW(&WNDCLASSEXW { lpszClassName: w!("JamcenterQuellen"), ..wc });
         RegisterClassExW(&WNDCLASSEXW { lpszClassName: w!("JamcenterChat"), ..wc });
+        RegisterClassExW(&WNDCLASSEXW { lpszClassName: w!("JamcenterStimmen"), ..wc });
         let dpi = GetDpiForSystem().max(96);
         let s = dpi as f32 / 96.0;
         SKALA.store(s.to_bits(), Relaxed);
@@ -3990,6 +4261,8 @@ pub fn ausfuehren() {
             bg: HBITMAP::default(),
             al: None,
             ch: None,
+            st: None,
+            stimm_knopf: HWND::default(),
             chat_knopf: HWND::default(),
             chat_gelesen: 0,
             chat_gen: 0,

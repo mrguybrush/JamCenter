@@ -242,6 +242,8 @@ impl Sender {
             self.mono.push(0.5 * (l + r));
         }
         g.anzeige.pegel_ein.max(spitze);
+        g.stimm_zufuehren(crate::gemeinsam::STIMM_SUMME, &self.mono, self.rate);
+        g.monitor_schreiben(&self.mischer.links[..n], &self.mischer.rechts[..n], self.rate);
         if g.regler.schutz.load(Relaxed) {
             let a = &g.analyse;
             self.spektrum.zufuehren(&self.mono, self.rate, |e| {
@@ -605,8 +607,8 @@ impl Netz {
             }
             let m = st.metronom;
             let z = &g.metronom;
-            z.bpm.set(m.bpm.max(1.0));
-            z.takt.store(m.takt.max(1) as u32, Relaxed);
+            z.bpm.set(if m.bpm < 1.0 { 100.0 } else { m.bpm });
+            z.takt.store(if m.takt == 0 { 4 } else { m.takt as u32 }, Relaxed);
             z.start_us.store(m.start_us, Relaxed);
             z.an.store(m.an, Relaxed);
             z.stand.store(m.stand, Relaxed);

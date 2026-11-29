@@ -2,6 +2,7 @@
 #![windows_subsystem = "windows"]
 
 mod abspielen;
+mod stimmen;
 mod analyse;
 mod aufnahmen;
 mod anleitung;

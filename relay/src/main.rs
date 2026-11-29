@@ -23,6 +23,8 @@ use std::time::{Duration, Instant};
 
 const ZEITLIMIT: Duration = Duration::from_secs(6);
 const MAX_RAEUME: usize = 500;
+/// Metronom eines neuen Raums: 100 BPM im 4er-Takt (aus)
+const METRONOM_VORGABE: Metronom = Metronom { an: false, bpm: 100.0, takt: 4, start_us: 0, stand: 0 };
 /// so viele Räume darf eine IP-Adresse gleichzeitig belegen
 const MAX_RAEUME_JE_IP: usize = 8;
 /// so viele Pakete je Sekunde nimmt ein Socket von einer IP-Adresse an (Ton ≈ 400–800/s)
@@ -124,7 +126,7 @@ impl Server {
     fn stand_an_alle(&self, raum: &[u8; 32], antwort: &mut Vec<u8>) {
         let z = self.zustand.lock().unwrap();
         let liste = Self::mitglieder_kopie(&z, raum);
-        let metronom = z.metronome.get(raum).copied().unwrap_or_default();
+        let metronom = z.metronome.get(raum).copied().unwrap_or(METRONOM_VORGABE);
         let aufnahme = z.aufnahmen.get(raum).cloned().unwrap_or_default();
         let spur = z.spuren.get(raum).map(|s| s.0.clone()).unwrap_or_default();
         let chat = z.chat_seq(raum);
@@ -163,7 +165,7 @@ impl Server {
             let name: String = name.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_').take(40).collect();
             let name = if name.is_empty() { "Aufnahme".to_string() } else { name };
             z.aufnahmen.insert(raum, Aufnahme { an: true, start_us: jetzt, name: name.clone() });
-            let metronom = klang.map(|k| (k, z.metronome.get(&raum).copied().unwrap_or_default()));
+            let metronom = klang.map(|k| (k, z.metronome.get(&raum).copied().unwrap_or(METRONOM_VORGABE)));
             let spur = z.spuren.get(&raum).map(|s| s.0.clone()).filter(|s| s.an);
             let _ = self.aufnehmer.try_send(aufnahme::Auftrag::Start { raum, kennung, name, start_us: jetzt, metronom, spur });
             println!("Raum {}: Aufnahme gestartet", kurz(&raum));
@@ -249,7 +251,7 @@ impl Server {
         if !mitglieder.iter().any(|m| m.sitzung == sitzung && m.adresse == von) {
             return;
         }
-        let alt = z.metronome.get(&raum).copied().unwrap_or_default();
+        let alt = z.metronome.get(&raum).copied().unwrap_or(METRONOM_VORGABE);
         let bpm = bpm.clamp(20.0, 300.0);
         let takt = takt.clamp(1, 12);
         // Gleicher Wunsch noch einmal (z. B. wiederholt, weil die Bestätigung unterwegs war):
@@ -362,7 +364,7 @@ impl Server {
         if status == STATUS_OK {
             z.sitzungen.insert(sitzung, h.raum);
         }
-        let metronom = z.metronome.get(&h.raum).copied().unwrap_or_default();
+        let metronom = z.metronome.get(&h.raum).copied().unwrap_or(METRONOM_VORGABE);
         let aufnahme = z.aufnahmen.get(&h.raum).cloned().unwrap_or_default();
         let spur = z.spuren.get(&h.raum).map(|s| s.0.clone()).unwrap_or_default();
         let chat = z.chat_seq(&h.raum);

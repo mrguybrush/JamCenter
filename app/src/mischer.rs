@@ -340,6 +340,8 @@ impl Mischer {
         let r = &g.regler;
         let a = &g.anzeige;
         let n = x.len().min(self.links.len());
+        // Stimmgerät hört den unbearbeiteten Eingang (auch wenn er im Mix aus ist)
+        g.stimm_zufuehren(c as u32, &x[..n], self.rate as u32);
         if !r.kanal_an[c].load(Relaxed) {
             // nur Pegel anzeigen
             let spitze = x[..n].iter().fold(0.0f32, |a, &v| a.max(v.abs()));

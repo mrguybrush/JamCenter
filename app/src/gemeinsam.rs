@@ -7,6 +7,11 @@ use std::sync::{Mutex, OnceLock};
 pub const MAX_KANAELE: usize = 64;
 /// Länge des Rings für die Frequenzanzeige im Equalizer
 pub const SPEKTRUM_N: usize = 4096;
+/// Stimmgerät: Ringpuffer der letzten Proben; Kanal „Summe“ (alles, was gesendet wird)
+pub const STIMM_N: usize = 8192;
+pub const STIMM_SUMME: u32 = 1000;
+/// Monitor (eigene Sendemischung hören): Stereo-Paare im Ring
+pub const MONITOR_N: usize = 16384;
 
 /// Gemeinsame Uhr aller Threads in µs (Bezug: erster Aufruf)
 pub fn uhr_us() -> u64 {
@@ -195,6 +200,8 @@ impl KanalFx {
 pub struct Regler {
     pub eingang_db: AtomicF32,
     pub stumm: AtomicBool,
+    /// eigene Sendemischung im eigenen Ausgang hören
+    pub monitor: AtomicBool,
     pub lautstaerke_db: AtomicF32,
     pub redundanz: AtomicBool,
     pub puffer_auto: AtomicBool,
@@ -254,6 +261,11 @@ pub struct Anzeige {
     pub spektrum_rate: AtomicU32,
     pub spektrum_pos: AtomicU32,
     pub spektrum: [AtomicF32; SPEKTRUM_N],
+    /// Stimmgerät: Kanal (u32::MAX = aus, STIMM_SUMME = Summe), Rate, Schreibposition, Proben
+    pub stimm_kanal: AtomicU32,
+    pub stimm_rate: AtomicU32,
+    pub stimm_pos: AtomicU32,
+    pub stimm: [AtomicF32; STIMM_N],
     pub kanal_anzahl: AtomicU32,
     /// davon Kanäle des Haupteingangs (danach folgen die Zusatzquellen)
     pub haupt_kanaele: AtomicU32,
@@ -295,6 +307,10 @@ pub struct Geteilt {
     pub zusatz_namen: Mutex<Vec<(String, f32)>>,
     /// Aufnahme vom Server, die gerade angehört wird (mischt die Wiedergabe hinzu)
     pub vorhoeren: Mutex<Option<crate::abspielen::Vorhoeren>>,
+    /// Monitor: Ring (Stereo-Paare), geschriebene Frames insgesamt, Rate
+    pub monitor_ring: Box<[AtomicF32]>,
+    pub monitor_frames: std::sync::atomic::AtomicU64,
+    pub monitor_rate: AtomicU32,
     /// Spur des Raums laut Server: an, Serverzeit von Position 0, Änderungszähler, (Datei, Ablage-Kennung)
     pub spur_an: AtomicBool,
     pub spur_start: AtomicU64,
@@ -319,6 +335,7 @@ impl Geteilt {
             regler: Regler {
                 eingang_db: AtomicF32::neu(0.0),
                 stumm: AtomicBool::new(false),
+                monitor: AtomicBool::new(false),
                 lautstaerke_db: AtomicF32::neu(0.0),
                 redundanz: AtomicBool::new(true),
                 puffer_auto: AtomicBool::new(false),
@@ -365,6 +382,10 @@ impl Geteilt {
                 spektrum_rate: AtomicU32::new(48_000),
                 spektrum_pos: AtomicU32::new(0),
                 spektrum: [const { AtomicF32::neu(0.0) }; SPEKTRUM_N],
+                stimm_kanal: AtomicU32::new(u32::MAX),
+                stimm_rate: AtomicU32::new(48_000),
+                stimm_pos: AtomicU32::new(0),
+                stimm: [const { AtomicF32::neu(0.0) }; STIMM_N],
                 kanal_anzahl: AtomicU32::new(0),
                 haupt_kanaele: AtomicU32::new(0),
                 kanal_namen: Mutex::new(Vec::new()),
@@ -393,6 +414,9 @@ impl Geteilt {
             server_ziel: AtomicU64::new(0),
             zusatz_namen: Mutex::new(Vec::new()),
             vorhoeren: Mutex::new(None),
+            monitor_ring: (0..MONITOR_N).map(|_| AtomicF32::neu(0.0)).collect(),
+            monitor_frames: std::sync::atomic::AtomicU64::new(0),
+            monitor_rate: AtomicU32::new(0),
             spur_an: AtomicBool::new(false),
             spur_start: AtomicU64::new(0),
             spur_stand: AtomicU32::new(0),
@@ -800,6 +824,47 @@ impl Einstellungen {
     pub fn kanaele_merken(&mut self, g: &Geteilt) {
         let n = (g.anzeige.kanal_anzahl.load(Relaxed) as usize).clamp(1, MAX_KANAELE);
         self.kanaele = format!("{}|{}", self.kanal_schluessel(), mix_text(g, n));
+    }
+}
+
+impl Geteilt {
+    /// Proben für das Stimmgerät mitschreiben (nur wenn es diesen Kanal hört)
+    pub fn stimm_zufuehren(&self, kanal: u32, x: &[f32], rate: u32) {
+        let a = &self.anzeige;
+        if a.stimm_kanal.load(Relaxed) != kanal {
+            return;
+        }
+        a.stimm_rate.store(rate, Relaxed);
+        let mut p = a.stimm_pos.load(Relaxed) as usize;
+        for &v in x {
+            a.stimm[p % STIMM_N].set(v);
+            p += 1;
+        }
+        a.stimm_pos.store((p % STIMM_N) as u32, Relaxed);
+    }
+
+    /// Die letzten `n` Proben des Stimmgeräts
+    pub fn stimm_lesen(&self, n: usize) -> Vec<f32> {
+        let a = &self.anzeige;
+        let n = n.min(STIMM_N);
+        let ende = a.stimm_pos.load(Relaxed) as usize + STIMM_N;
+        (ende - n..ende).map(|i| a.stimm[i % STIMM_N].get()).collect()
+    }
+
+    /// Sendemischung für den Monitor ablegen
+    pub fn monitor_schreiben(&self, l: &[f32], r: &[f32], rate: u32) {
+        if !self.regler.monitor.load(Relaxed) {
+            return;
+        }
+        self.monitor_rate.store(rate, Relaxed);
+        let mut f = self.monitor_frames.load(Relaxed);
+        for (a, b) in l.iter().zip(r) {
+            let i = (f as usize * 2) % MONITOR_N;
+            self.monitor_ring[i].set(*a);
+            self.monitor_ring[i + 1].set(*b);
+            f += 1;
+        }
+        self.monitor_frames.store(f, Relaxed);
     }
 }
 

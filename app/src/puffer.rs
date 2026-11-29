@@ -276,6 +276,8 @@ pub struct Wiedergabe {
     begrenzer: Begrenzer,
     klick: KlickGeber,
     spur: SpurGeber,
+    /// Monitor: gelesene Frames (None = aus)
+    monitor_lese: Option<u64>,
     geteilt: Arc<Geteilt>,
 }
 
@@ -305,6 +307,7 @@ impl Wiedergabe {
             begrenzer: Begrenzer::neu(aus_rate as f32),
             klick: KlickGeber::neu(),
             spur: SpurGeber::default(),
+            monitor_lese: None,
             geteilt,
         }
     }
@@ -348,12 +351,41 @@ impl Wiedergabe {
         let g = self.geteilt.clone();
         self.klick.mischen(aus, &g, self.aus_rate);
         self.spur.mischen(aus, &g, self.aus_rate);
+        self.monitor_mischen(aus, &g);
         // Aufnahme anhören (nur lokal)
         if let Ok(mut v) = g.vorhoeren.try_lock() {
             if let Some(v) = v.as_mut() {
                 v.mischen(aus, self.aus_rate, &g);
             }
         };
+    }
+
+    /// Eigene Sendemischung dazumischen (Monitor). Abstand zum Schreiben = ein Block plus 1 ms;
+    /// läuft er davon (andere Taktquelle), wird neu angesetzt.
+    fn monitor_mischen(&mut self, aus: &mut [f32], g: &Geteilt) {
+        let rate = g.monitor_rate.load(Relaxed) as f64;
+        if !g.regler.monitor.load(Relaxed) || (rate - self.aus_rate).abs() > 1.0 {
+            self.monitor_lese = None;
+            return;
+        }
+        let n = aus.len() / CH;
+        let geschrieben = g.monitor_frames.load(Relaxed);
+        let ziel = n as u64 + (self.aus_rate / 1000.0) as u64;
+        let lese = match self.monitor_lese {
+            Some(l) if l + n as u64 <= geschrieben && geschrieben - l <= ziel * 3 + 256 => l,
+            _ => {
+                if geschrieben < ziel {
+                    return;
+                }
+                geschrieben - ziel
+            }
+        };
+        for i in 0..n {
+            let k = ((lese + i as u64) as usize * 2) % crate::gemeinsam::MONITOR_N;
+            aus[i * CH] += g.monitor_ring[k].get();
+            aus[i * CH + 1] += g.monitor_ring[k + 1].get();
+        }
+        self.monitor_lese = Some(lese + n as u64);
     }
 
     fn ton_fuellen(&mut self, aus: &mut [f32]) {
