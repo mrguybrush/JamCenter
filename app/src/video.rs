@@ -16,8 +16,7 @@ use windows::Win32::System::Com::StructuredStorage::{IPropertyBag2, PROPBAG2};
 use windows::Win32::System::Com::*;
 use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
 
-/// Obergrenze und Untergrenze der Video-Bitrate (kbit/s)
-pub const MAX_KBIT: f32 = 1000.0;
+/// Untergrenze der Video-Bitrate (kbit/s); die Obergrenze stellt man im Videofenster ein
 pub const MIN_KBIT: f32 = 120.0;
 /// größte Video-Nachricht (Schlüsselbild in voller Auflösung): 1024 Teile à 1100 Bytes
 pub const MAX_NACHRICHT: usize = 1024 * 1100;
@@ -418,13 +417,16 @@ struct Automatik {
 }
 
 impl Automatik {
-    fn neu() -> Self {
-        Automatik { kbit: 500.0, puffer_min: f32::MAX, ruhig_seit: Instant::now(), pause_bis: None, t: Instant::now() }
+    /// Start bei 60 % der Höchst-Bitrate (früher fest 0,5 Mbit/s – das dauerte ewig bis zur vollen Qualität)
+    fn neu(g: &Geteilt) -> Self {
+        Automatik { kbit: (g.video_max_kbit.get() * 0.6).max(MIN_KBIT), puffer_min: f32::MAX, ruhig_seit: Instant::now(), pause_bis: None, t: Instant::now() }
     }
 
     /// einmal je Sekunde; liefert (kbit/s, Pause, Hinweis)
     fn takt(&mut self, g: &Geteilt) -> (f32, bool, &'static str) {
         let a = &g.anzeige;
+        let max = g.video_max_kbit.get().max(MIN_KBIT);
+        self.kbit = self.kbit.min(max);
         if self.t.elapsed() >= Duration::from_secs(1) {
             self.t = Instant::now();
             let verlust = a.partner_verlust.get();
@@ -442,15 +444,15 @@ impl Automatik {
                 self.ruhig_seit = Instant::now();
                 // Pufferbasis neu lernen (die Gegenstelle passt ihren Puffer an)
                 self.puffer_min = f32::MAX;
-            } else if self.ruhig_seit.elapsed() > Duration::from_secs(4) {
-                self.kbit = (self.kbit * 1.15).min(MAX_KBIT);
+            } else if self.ruhig_seit.elapsed() > Duration::from_secs(2) {
+                self.kbit = (self.kbit * 1.3).min(max);
                 self.ruhig_seit = Instant::now();
             }
         }
         let pause = self.pause_bis.is_some_and(|t| Instant::now() < t);
         let hinweis = if pause {
             "Video pausiert – der Ton braucht die Leitung"
-        } else if self.kbit < MAX_KBIT * 0.5 {
+        } else if self.kbit < max * 0.5 {
             "Automatik: Video gedrosselt"
         } else {
             ""
@@ -493,7 +495,7 @@ unsafe fn laufen(quelle: &str, fps: u32, g: &Geteilt, stop: &AtomicBool) -> Resu
     }
     let mut breite: u32 = 640;
     let mut qualitaet = 0.6f32;
-    let mut auto = Automatik::neu();
+    let mut auto = Automatik::neu(g);
     let abstand = Duration::from_secs_f64(1.0 / fps as f64);
     let mut naechstes = Instant::now();
     *g.video_status.lock().unwrap() = String::new();
@@ -551,7 +553,7 @@ unsafe fn laufen(quelle: &str, fps: u32, g: &Geteilt, stop: &AtomicBool) -> Resu
 unsafe fn bildschirm_laufen(fps: u32, g: &Geteilt, stop: &AtomicBool) -> Result<(), String> {
     let mut dup = Duplizierung::neu().ok();
     let mut enc: Option<crate::h264::Encoder> = None;
-    let mut auto = Automatik::neu();
+    let mut auto = Automatik::neu(g);
     let abstand = Duration::from_secs_f64(1.0 / fps as f64);
     let mut naechstes = Instant::now();
     *g.video_status.lock().unwrap() = String::new();

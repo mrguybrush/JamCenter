@@ -89,14 +89,14 @@ impl Encoder {
     pub unsafe fn neu(w: u32, h: u32, fps: u32, kbit: u32) -> Result<Encoder, String> {
         let mft: IMFTransform = CoCreateInstance(&CMSH264EncoderMFT, None, CLSCTX_INPROC_SERVER).map_err(fehler)?;
         // Einstellungen VOR den Typen: geringe Verzögerung (sonst puffert der Encoder Bilder),
-        // konstante Bitrate, alle 10 s ein Schlüsselbild
+        // konstante Bitrate, nur jede Minute ein Schlüsselbild (sonst wird das Bild regelmäßig kurz unscharf; bei Verlust fordert der Empfänger eins an)
         let api = mft.cast::<ICodecAPI>().ok();
         if let Some(a) = &api {
             let r = [
                 a.SetValue(&CODECAPI_AVLowLatencyMode, &VARIANT::from(true)),
                 a.SetValue(&CODECAPI_AVEncCommonRateControlMode, &VARIANT::from(0u32)),
                 a.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &VARIANT::from(kbit * 1000)),
-                a.SetValue(&CODECAPI_AVEncMPVGOPSize, &VARIANT::from(fps * 10)),
+                a.SetValue(&CODECAPI_AVEncMPVGOPSize, &VARIANT::from(fps * 60)),
             ];
             if std::env::var("JC_H264_DEBUG").is_ok() {
                 eprintln!("CodecAPI: {:?}", r.iter().map(|x| x.as_ref().map_err(|e| e.code())).collect::<Vec<_>>());

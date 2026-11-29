@@ -72,6 +72,9 @@ const WM_UPDATE: u32 = WM_APP + 9;
 const ID_VI_QUELLE: i32 = 4200;
 const ID_VI_FPS: i32 = 4201;
 const VIDEO_FPS: [u32; 6] = [5, 10, 15, 20, 25, 30];
+const ID_VI_KBIT: i32 = 4202;
+/// wählbare Höchst-Bitrate (kbit/s); die Automatik nimmt sie zurück, sobald der Ton leidet
+const VIDEO_KBIT: [u32; 5] = [1000, 2000, 4000, 6000, 8000];
 const ID_ST_KANAL: i32 = 4100;
 const ID_MP_MONITOR: i32 = 903;
 const ID_MP_FERN: i32 = 904;
@@ -924,6 +927,7 @@ struct VideoFenster {
     hwnd: HWND,
     quelle: HWND,
     fps: HWND,
+    kbit: HWND,
     status: HWND,
     flaeche: RECT,
     /// Einträge der Quellen-Auswahl als Einstellungswert ("" = aus)
@@ -3818,7 +3822,7 @@ impl App {
         };
         dunkle_titelleiste(fenster);
         self.label_in(fenster, "Senden", (16, 21, 56, 20), C_TEXT2, self.font);
-        let quelle = self.auswahl_in(fenster, (74, 16, 300, 0), ID_VI_QUELLE, false);
+        let quelle = self.auswahl_in(fenster, (74, 16, 240, 0), ID_VI_QUELLE, false);
         let mut quellen = vec![String::new(), "bildschirm".to_string()];
         let mut namen = vec!["Aus".to_string(), "Bildschirm".to_string()];
         for k in crate::video::kameras() {
@@ -3827,13 +3831,18 @@ impl App {
         }
         let wahl = quellen.iter().position(|q| *q == self.einst.video_quelle).unwrap_or(0);
         Self::eintraege(quelle, &namen, wahl);
-        self.label_in(fenster, "Bilder/s", (388, 21, 60, 20), C_TEXT2, self.font);
-        let fps = self.auswahl_in(fenster, (450, 16, 80, 0), ID_VI_FPS, false);
+        self.label_in(fenster, "Bilder/s", (326, 21, 58, 20), C_TEXT2, self.font);
+        let fps = self.auswahl_in(fenster, (386, 16, 66, 0), ID_VI_FPS, false);
+        self.label_in(fenster, "max.", (462, 21, 34, 20), C_TEXT2, self.font);
+        let kbit = self.auswahl_in(fenster, (498, 16, 112, 0), ID_VI_KBIT, false);
+        let kbit_namen: Vec<String> = VIDEO_KBIT.iter().map(|k| format!("{} Mbit/s", k / 1000)).collect();
+        let kbit_wahl = VIDEO_KBIT.iter().position(|&k| k == self.einst.video_kbit).unwrap_or(1);
+        Self::eintraege(kbit, &kbit_namen, kbit_wahl);
         let fps_namen: Vec<String> = VIDEO_FPS.iter().map(|f| f.to_string()).collect();
         let fps_wahl = VIDEO_FPS.iter().position(|&f| f == self.einst.video_fps).unwrap_or(2);
         Self::eintraege(fps, &fps_namen, fps_wahl);
-        let status = self.label_in(fenster, "", (544, 14, 240, 34), C_TEXT2, self.font_klein);
-        self.vf = Some(VideoFenster { hwnd: fenster, quelle, fps, status, flaeche: self.pr(16, 58, 768, 432), quellen });
+        let status = self.label_in(fenster, "", (620, 14, 168, 34), C_TEXT2, self.font_klein);
+        self.vf = Some(VideoFenster { hwnd: fenster, quelle, fps, kbit, status, flaeche: self.pr(16, 58, 768, 432), quellen });
         self.video_neu = true;
         let _ = ShowWindow(fenster, SW_SHOW);
     }
@@ -3842,6 +3851,7 @@ impl App {
     unsafe fn video_takt(&mut self) {
         let g = self.geteilt.clone();
         let soll = self.sitzung.is_some() && g.anzeige.partner_da.load(Relaxed) && !self.einst.video_quelle.is_empty();
+        g.video_max_kbit.set(self.einst.video_kbit as f32);
         let passt = self.video.as_ref().is_some_and(|v| v.quelle == self.einst.video_quelle && v.fps == self.einst.video_fps);
         if (!soll || !passt) && self.video.is_some() {
             if let Some(v) = self.video.take() {
@@ -3943,6 +3953,10 @@ impl App {
                         let k = SendMessageW(vf.quelle, CB_GETCURSEL, WPARAM(0), LPARAM(0)).0.max(0) as usize;
                         self.einst.video_quelle = vf.quellen.get(k).cloned().unwrap_or_default();
                         self.einst.speichern();
+                    } else if id == ID_VI_KBIT {
+                        let k = SendMessageW(vf.kbit, CB_GETCURSEL, WPARAM(0), LPARAM(0)).0.max(0) as usize;
+                        self.einst.video_kbit = VIDEO_KBIT.get(k).copied().unwrap_or(2000);
+                        self.einst.speichern();
                     } else if id == ID_VI_FPS {
                         let k = SendMessageW(vf.fps, CB_GETCURSEL, WPARAM(0), LPARAM(0)).0.max(0) as usize;
                         self.einst.video_fps = VIDEO_FPS.get(k).copied().unwrap_or(15);
@@ -3954,7 +3968,13 @@ impl App {
             WM_PAINT => {
                 let mut ps = PAINTSTRUCT::default();
                 let hdc = BeginPaint(fenster, &mut ps);
+                // Hintergrund nur außerhalb der Videofläche – sonst blitzt sie bei jedem Bild grau auf
+                if let Some(vf) = &self.vf {
+                    let r = vf.flaeche;
+                    ExcludeClipRect(hdc, r.left, r.top, r.right, r.bottom);
+                }
                 fuellen(hdc, &ps.rcPaint, C_KARTE);
+                SelectClipRgn(hdc, HRGN::default());
                 self.video_malen(hdc);
                 let _ = EndPaint(fenster, &ps);
                 Some(LRESULT(0))
@@ -4106,7 +4126,12 @@ impl App {
             WM_PAINT => {
                 let mut ps = PAINTSTRUCT::default();
                 let hdc = BeginPaint(fenster, &mut ps);
+                if let Some(st) = &self.st {
+                    let r = st.flaeche;
+                    ExcludeClipRect(hdc, r.left, r.top, r.right, r.bottom);
+                }
                 fuellen(hdc, &ps.rcPaint, C_KARTE);
+                SelectClipRgn(hdc, HRGN::default());
                 self.stimm_malen(hdc);
                 let _ = EndPaint(fenster, &ps);
                 Some(LRESULT(0))

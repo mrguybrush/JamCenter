@@ -335,6 +335,8 @@ pub struct Geteilt {
     pub video_rein: Mutex<Vec<Vec<u8>>>,
     pub video_eigen: Mutex<Option<crate::video::Bild>>,
     pub video_kbit: AtomicF32,
+    /// eingestellte Höchst-Bitrate (kbit/s)
+    pub video_max_kbit: AtomicF32,
     /// Gegenstelle möchte ein Schlüsselbild von uns / wir möchten eins von ihr
     pub video_key: AtomicBool,
     pub video_key_anfordern: AtomicBool,
@@ -450,6 +452,7 @@ impl Geteilt {
             video_rein: Mutex::new(Vec::new()),
             video_eigen: Mutex::new(None),
             video_kbit: AtomicF32::neu(0.0),
+            video_max_kbit: AtomicF32::neu(2000.0),
             video_key: AtomicBool::new(false),
             video_key_anfordern: AtomicBool::new(false),
             video_fenster_offen: AtomicBool::new(false),
@@ -546,6 +549,8 @@ pub struct Einstellungen {
     /// Video: Quelle ("" = aus, "bildschirm", "kamera:<Name>") und Bilder je Sekunde
     pub video_quelle: String,
     pub video_fps: u32,
+    /// Höchst-Bitrate des Videos (kbit/s)
+    pub video_kbit: u32,
     pub redundanz: bool,
     pub schutz: bool,
     pub puffer_auto: bool,
@@ -584,6 +589,7 @@ impl Default for Einstellungen {
             zusatz_exklusiv: true,
             video_quelle: String::new(),
             video_fps: 15,
+            video_kbit: 2000,
             redundanz: true,
             schutz: true,
             puffer_auto: false,
@@ -660,6 +666,7 @@ impl Einstellungen {
                 "zusatz_exklusiv" => e.zusatz_exklusiv = b,
                 "video_quelle" => e.video_quelle = v,
                 "video_fps" => e.video_fps = v.parse().unwrap_or(15).clamp(1, 30),
+                "video_kbit" => e.video_kbit = v.parse().unwrap_or(2000).clamp(500, 8000),
                 "redundanz" => e.redundanz = b,
                 "schutz" => e.schutz = b,
                 "puffer_auto" if puffer_neu => e.puffer_auto = b,
@@ -686,7 +693,7 @@ impl Einstellungen {
         let _ = std::fs::create_dir_all(&o);
         let b = |x: bool| if x { "1" } else { "0" };
         let text = format!(
-            "raum={}\npasswort={}\nname={}\nserver={}\neingang={}\nausgang={}\ntreiber={}\nasio_eingang={}\nasio_ausgang={}\nasio_block={}\nexklusiv={}\nredundanz={}\nschutz={}\npuffer_auto={}\npuffer_ms={}\neingang_db={}\nlautstaerke_db={}\nmetronom_db={}\nkanaele={}\nstereo={}\nhall_groesse={}\nmetronom_klang={}\nmix_preset={}\npuffer_vorgabe=2\naufnahme_metronom={}\nzusatz={}\nspur_db={}\nzusatz_exklusiv={}\nvideo_quelle={}\nvideo_fps={}\n",
+            "raum={}\npasswort={}\nname={}\nserver={}\neingang={}\nausgang={}\ntreiber={}\nasio_eingang={}\nasio_ausgang={}\nasio_block={}\nexklusiv={}\nredundanz={}\nschutz={}\npuffer_auto={}\npuffer_ms={}\neingang_db={}\nlautstaerke_db={}\nmetronom_db={}\nkanaele={}\nstereo={}\nhall_groesse={}\nmetronom_klang={}\nmix_preset={}\npuffer_vorgabe=2\naufnahme_metronom={}\nzusatz={}\nspur_db={}\nzusatz_exklusiv={}\nvideo_quelle={}\nvideo_fps={}\nvideo_kbit={}\n",
             maskieren(&self.raum),
             maskieren(&crate::tresor::verpacken(&self.passwort)),
             maskieren(&self.name),
@@ -715,7 +722,8 @@ impl Einstellungen {
             self.spur_db,
             b(self.zusatz_exklusiv),
             maskieren(&self.video_quelle),
-            self.video_fps
+            self.video_fps,
+            self.video_kbit
         );
         let _ = std::fs::write(o.join("einstellungen.txt"), text);
     }

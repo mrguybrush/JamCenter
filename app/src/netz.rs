@@ -808,7 +808,8 @@ impl Netz {
             self.video_guthaben = 0.0;
             return;
         }
-        self.video_guthaben = (self.video_guthaben + kbit * 1000.0 / 8.0 * 1.3 * dt).min(4000.0);
+        // höchstens 8 KB am Stück (bei 8 Mbit/s reichen 4 KB je Durchlauf nicht)
+        self.video_guthaben = (self.video_guthaben + kbit * 1000.0 / 8.0 * 1.3 * dt).min(8000.0);
         if self.video_bild.is_none() {
             if let Some(b) = g.video_raus.lock().unwrap().take() {
                 self.video_nr = self.video_nr.wrapping_add(1);

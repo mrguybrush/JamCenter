@@ -103,7 +103,7 @@ Einstellungen `%APPDATA%\Jamcenter\` (`einstellungen.txt`, Passwort per DPAPI; a
   **Bildschirm** (1.10.0, ersetzt die Kacheln aus 1.9.1 – die bauten das Bild stückweise auf und flackerten): Aufnahme per Desktop
   Duplication (`Duplizierung`, D3D11-Staging-Textur, GDI nur als Rückfall, Mauszeiger selbst eingezeichnet), volle Auflösung, **H.264** über die
   Windows-MFTs (`app/src/h264.rs`, CMSH264EncoderMFT/DecoderMFT, synchron). Wichtig: `CODECAPI_AVLowLatencyMode` VOR den Medientypen setzen, sonst
-  puffert der Encoder alle Bilder; Baseline-Profil, CBR = Automatik-Bitrate, GOP 10 s. Nachricht 'H'+Breite+Höhe+Schlüssel+Annex-B, bis 1024 Teile.
+  puffert der Encoder alle Bilder; Baseline-Profil, CBR = Automatik-Bitrate, GOP 60 s (10 s ließ das Bild regelmäßig kurz unscharf werden). 1.10.2: Videofenster malte die Videofläche vor jedem Bild grau (Flackern) – Hintergrund jetzt per ExcludeClipRect nur außerhalb; Höchst-Bitrate im Videofenster wählbar (1–8 Mbit/s, `video_kbit`, Vorgabe 2), Automatik startet bei 60 % davon und steigt alle 2 s um 30 %. Nachricht 'H'+Breite+Höhe+Schlüssel+Annex-B, bis 1024 Teile.
   Sender kodiert nur, wenn die vorige Nachricht raus ist (Strom lückenlos). Empfänger: Netz meldet fehlende Bilder ('L' in `video_rein`) und bittet
   per `T_VIDEO_STEUER` um ein Schlüsselbild; Thread „video-empfang“ (`empfang_starten`) dekodiert nur bei offenem Fenster, wartet nach Verlust/Öffnen
   auf ein Schlüsselbild (Bitte höchstens alle 3 s). Gemessen 2560×1440: Schlüsselbild ~170–220 KB, danach 0,5–3 KB je Bild; Sender ~30 ms/Bild,
